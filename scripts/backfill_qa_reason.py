@@ -74,8 +74,11 @@ def make_deep_classifier(kb: KnowledgeBase) -> Callable[[str], str]:
             print(f"  重判失败：{question[:30]}（{type(exc).__name__}）", file=sys.stderr)
             return _BELOW
         if not result.refused:
-            return "ok"
-        return str(result.refusal_reason or "refused")
+            reason = "ok"
+        else:
+            reason = str(result.refusal_reason or "refused")
+        print(f"  重判 {question[:24]} -> {reason}", file=sys.stderr, flush=True)
+        return reason
 
     return classify_deep
 
@@ -87,13 +90,18 @@ def backfill(
     dry_run: bool = False,
     recheck: bool = False,
     classify_fn: Callable[[str], str] | None = None,
+    cache: dict[str, str] | None = None,
 ) -> dict[str, int | str]:
-    """recheck=True 时按「现在能不能答上」重判所有拒答记录，写进 recheck_reason。"""
+    """recheck=True 时按「现在能不能答上」重判所有拒答记录，写进 recheck_reason。
+
+    ``cache`` 可跨文件共享：同一个问题在多个轮转文件里出现时只重判一次
+    （``--deep`` 每题都要调模型，跨文件复用能把 169 条压到 60 多条）。
+    """
     lines = path.read_text(encoding="utf-8").splitlines()
     stats: dict[str, int | str] = {"file": str(path), "lines": len(lines), "patched": 0,
                                    _OFF_TOPIC: 0, _BELOW: 0, _UNSUPPORTED: 0, "ok": 0,
                                    "refused": 0, "skipped": 0}
-    cache: dict[str, str] = {}
+    cache = cache if cache is not None else {}
     out: list[str] = []
     for line in lines:
         if not line.strip():
@@ -184,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     classify_fn = make_deep_classifier(kb) if args.deep else None
     total = 0
     totals: dict[str, int] = {_OFF_TOPIC: 0, _BELOW: 0, _UNSUPPORTED: 0, "ok": 0}
+    shared_cache: dict[str, str] = {}
     for path in files:
         stats = backfill(
             path,
@@ -191,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             recheck=args.recheck,
             classify_fn=classify_fn,
+            cache=shared_cache,
         )
         total += int(stats["patched"])
         for key in totals:
@@ -199,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"{path.name}: 共 {stats['lines']} 行，{head} {stats['patched']} 条"
             f"（跑题 {stats[_OFF_TOPIC]} / 低于门槛 {stats[_BELOW]} /"
-            f" 有依据但没答好 {stats[_UNSUPPORTED]} / 现在答得上 {stats.get('ok', 0)}）"
+            f" 有依据但没答好 {stats[_UNSUPPORTED]} / 现在答得上 {stats.get('ok', 0)}）",
+            flush=True,
         )
     print(
         f"合计：跑题 {totals[_OFF_TOPIC]} / 低于门槛 {totals[_BELOW]} /"
