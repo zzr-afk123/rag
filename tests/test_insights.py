@@ -177,6 +177,67 @@ def test_department_inferred_from_keywords_when_field_missing(tmp_path: Path) ->
     assert [row["id"] for row in summary["departments"]] == ["lib"]
 
 
+def test_question_flag_follows_latest_attempt(tmp_path: Path) -> None:
+    """以前答不上、现在能答了：标注不能还挂着「未答上」。"""
+    now = datetime(2026, 11, 11, 10, 0, 0)
+    path = tmp_path / "qa.jsonl"
+    write_records(
+        path,
+        [
+            {"ts": "2026-11-10T09:00:00", "question": "休学最长可以多久？", "refused": True, "departments": ["jwc"]},
+            {"ts": "2026-11-10T09:30:00", "question": "休学最长可以多久？", "refused": False, "departments": ["jwc"]},
+            {"ts": "2026-11-10T10:00:00", "question": "复学要交什么材料", "refused": True, "departments": ["jwc"]},
+        ],
+    )
+    records = load_records(tmp_path, days=30, now=now)
+    summary = summarize(records, directory=DepartmentDirectory.load(REPO_DEPARTMENTS), days=30, now=now)
+
+    top = {item["question"]: item for item in summary["top_questions"]}
+    assert top["休学最长可以多久？"]["refused"] is False, "最近一次答上了"
+    assert top["休学最长可以多久？"]["refused_count"] == 1, "历史拒答次数仍要留着"
+    assert top["休学最长可以多久？"]["count"] == 2
+    assert top["复学要交什么材料"]["refused"] is True
+
+    jwc = next(row for row in summary["departments"] if row["id"] == "jwc")
+    dept_top = {item["question"]: item for item in jwc["top_questions"]}
+    assert dept_top["休学最长可以多久？"]["refused"] is False
+
+    refused_names = [item["question"] for item in summary["refused_questions"]]
+    assert refused_names == ["复学要交什么材料"], "已经能答的问题不算缺口"
+
+
+def test_refused_questions_keeps_only_still_failing(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 11, 10, 0, 0)
+    path = tmp_path / "qa.jsonl"
+    write_records(
+        path,
+        [
+            {"ts": "2026-11-10T09:00:00", "question": "郑州天气怎么样", "refused": True, "departments": []},
+            {"ts": "2026-11-10T09:10:00", "question": "郑州天气怎么样", "refused": False, "departments": []},
+        ],
+    )
+    records = load_records(tmp_path, days=30, now=now)
+    summary = summarize(records, directory=DepartmentDirectory.load(REPO_DEPARTMENTS), days=30, now=now)
+    assert summary["refused"] == 1, "总量按次统计，仍算一次拒答"
+    assert summary["refused_questions"] == []
+
+
+def test_refused_questions_skips_offtopic_and_noise(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 11, 10, 0, 0)
+    path = tmp_path / "qa.jsonl"
+    write_records(
+        path,
+        [
+            {"ts": "2026-11-10T09:00:00", "question": "郑州天气怎么样", "refused": True, "reason": "off_topic"},
+            {"ts": "2026-11-10T09:01:00", "question": "sdjaj", "refused": True, "reason": "below_threshold"},
+            {"ts": "2026-11-10T09:02:00", "question": "研究生推免名额怎么分配？", "refused": True, "reason": "below_threshold"},
+        ],
+    )
+    records = load_records(tmp_path, days=30, now=now)
+    summary = summarize(records, directory=DepartmentDirectory.load(REPO_DEPARTMENTS), days=30, now=now)
+    assert [item["question"] for item in summary["refused_questions"]] == ["研究生推免名额怎么分配？"]
+
+
 # --------------------------------------------------------------------------
 # 周报与投递
 # --------------------------------------------------------------------------

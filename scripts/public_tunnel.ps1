@@ -25,6 +25,7 @@ param(
     [switch]$BindLan,
     [int]$StartupTimeoutSeconds = 180,
     [switch]$NoHeartbeat,
+    [switch]$NoNamed,
     [switch]$NoBrowser
 )
 
@@ -186,6 +187,28 @@ if (-not $cloudflared) {
     throw "找不到 cloudflared（Cloudflare 隧道客户端）。`n安装命令：winget install --id Cloudflare.cloudflared -e"
 }
 
+# ---------- 固定域名（named tunnel）优先 ----------
+# config\named_tunnel.json 写好 {"tunnel":"名字","hostname":"rag.域名"} 后，
+# 启动器会先走 named tunnel（地址固定、不受 quick tunnel 的 429 限流影响）。
+$NamedConf = Join-Path $ProjectRoot "config\named_tunnel.json"
+$NamedTunnel = ""
+$NamedHost = ""
+$NamedUrl = ""
+if (-not $NoNamed -and (Test-Path $NamedConf)) {
+    try {
+        $nc = Get-Content $NamedConf -Raw -Encoding UTF8 | ConvertFrom-Json
+        $NamedTunnel = ([string]$nc.tunnel).Trim()
+        $NamedHost = ([string]$nc.hostname).Trim().TrimEnd("/")
+        if ($NamedTunnel -and $NamedHost) {
+            $NamedUrl = "https://" + $NamedHost
+        } else {
+            $NamedTunnel = ""; $NamedHost = ""
+        }
+    } catch {
+        $NamedTunnel = ""; $NamedHost = ""
+    }
+}
+
 # ---------- 已经在跑就直接告诉他 ----------
 if ((Test-Path $PidFile) -and (Test-Path $UrlFile)) {
     try {
@@ -210,6 +233,8 @@ Remove-Item $PidFile, $UrlFile -ErrorAction SilentlyContinue
 $server = $null
 $tunnel = $null
 $model = $null
+$sshTunnel = $null
+$tunnelKind = "cloudflare"
 $reusedServer = $false
 $reusedModel = $false
 
@@ -322,19 +347,94 @@ try {
         }
     }
 
-    # ---------- 2. 公网隧道 ----------
+    # ---------- 2. 公网隧道（带 DNS 验证，没生效就换一条重试）----------
     Write-Step "创建 Cloudflare 临时隧道..." "Creating Cloudflare quick tunnel..."
     $urlPattern = 'https://(?<host>[A-Za-z0-9-]+)\.trycloudflare\.com'
     # cloudflared 出错时会打印 api.trycloudflare.com 这类控制面域名，别把它当隧道地址
     $notTunnel = @("api", "www", "developers", "dash")
+    $probeCode = @"
+import socket, sys, time
+try:
+    import httpx
+except Exception as exc:
+    print('ERR no-httpx ' + type(exc).__name__)
+    raise SystemExit(0)
+url = sys.argv[1]
+host = url.split('://', 1)[1].split('/', 1)[0]
+for _ in range(10):
+    try:
+        socket.getaddrinfo(host, 443)
+        break
+    except OSError:
+        time.sleep(5)
+else:
+    print('ERR dns')
+    raise SystemExit(0)
+last = 'timeout'
+for _ in range(6):
+    try:
+        print(httpx.get(url + '/health', timeout=15.0).status_code)
+        break
+    except Exception as exc:
+        last = type(exc).__name__
+        time.sleep(3)
+else:
+    print('ERR ' + last)
+"@
+    # ---------- 2a. 有固定域名就先走 named tunnel ----------
     $url = $null
     $lastError = ""
+    $probeError = ""
     $tunnel = $null
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        if ($attempt -gt 1) {
-            Write-Note "隧道没建成，$(10 * $attempt) 秒后重试（第 $attempt/3 次）" "Tunnel attempt $attempt of 3 failed; retrying in $(10 * $attempt)s"
-            Start-Sleep -Seconds (10 * $attempt)
+    if ($NamedTunnel) {
+        Write-Step "启动固定域名隧道（$NamedHost）..." "Starting the named tunnel for $NamedHost..."
+        Remove-Item $TunnelOut, $TunnelErr -ErrorAction SilentlyContinue
+        # 注意：named tunnel 不能带 --no-autoupdate（该版本 tunnel run 会静默退出，日志 0 字节）
+        $tunnel = Start-Process -FilePath $cloudflared `
+            -ArgumentList @("tunnel", "run", "--url", "http://127.0.0.1:$Port", $NamedTunnel) `
+            -WorkingDirectory $ProjectRoot -NoNewWindow `
+            -RedirectStandardOutput $TunnelOut -RedirectStandardError $TunnelErr -PassThru
+        $deadline = (Get-Date).AddSeconds(45)
+        $connected = $false
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            if (Test-Path $TunnelErr) {
+                try { $text = Get-Content $TunnelErr -Raw -ErrorAction Stop } catch { $text = "" }
+                if ($text -match "Registered tunnel connection") { $connected = $true; break }
+            }
+            if ($tunnel.HasExited) { break }
         }
+        if ($connected) {
+            Write-Step "验证固定域名 $NamedHost ..." "Verifying https://$NamedHost ..."
+            $namedProbe = $null
+            try { $namedProbe = (& $VenvPython -c $probeCode $NamedUrl 2>&1 | Select-Object -Last 1) } catch { }
+            if ("$namedProbe".Trim() -eq "200") {
+                $url = $NamedUrl
+                $tunnelKind = "named"
+                Write-Step "固定域名可用：$NamedUrl" "Named hostname is healthy: $NamedUrl"
+            } else {
+                Write-Note "固定域名没通（$("$namedProbe".Trim())），改回临时隧道" "Named hostname failed ($("$namedProbe".Trim())); falling back to a quick tunnel"
+            }
+        } else {
+            $namedErr = ""
+            try { $namedErr = ((Get-Content $TunnelErr -Tail 3 -ErrorAction Stop) -join " | ") } catch { }
+            Write-Note "固定域名隧道没连上，改回临时隧道（$namedErr）" "Named tunnel did not connect; falling back to a quick tunnel ($namedErr)"
+            try { $lastError = $namedErr } catch { }
+        }
+        if (-not $url) {
+            if ($tunnel -and -not $tunnel.HasExited) { Stop-Tree $tunnel.Id }
+            $tunnel = $null
+        }
+    }
+
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        if ($url) { break }
+        if ($attempt -gt 1) {
+            $wait = 15 * ($attempt - 1)
+            Write-Note "隧道没建成，$wait 秒后重试（第 $attempt/3 次）" "Tunnel attempt $attempt of 3 failed; retrying in ${wait}s"
+            Start-Sleep -Seconds $wait
+        }
+        $url = $null
         Remove-Item $TunnelOut, $TunnelErr -ErrorAction SilentlyContinue
         $tunnel = Start-Process -FilePath $cloudflared `
             -ArgumentList @("tunnel", "--url", "http://127.0.0.1:$Port", "--no-autoupdate", "--protocol", "http2") `
@@ -361,54 +461,110 @@ try {
                 break
             }
         }
-        if ($url) { break }
+        if (-not $url) {
+            if ($tunnel -and -not $tunnel.HasExited) { Stop-Tree $tunnel.Id }
+            $tunnel = $null
+            continue
+        }
+
+        # ---------- 3. 从公网侧验一次：DNS 必须真的解析出来，拿不到 200 就换一条隧道 ----------
+        $url = $url.Trim()
+        Write-Step "验证公网地址..." "Verifying the public URL..."
+        $probe = $null
+        try {
+            $probe = (& $VenvPython -c $probeCode $url 2>&1 | Select-Object -Last 1)
+        } catch { }
+        if ("$probe".Trim() -eq "200") {
+            Write-Step "公网访问正常（/health 200）" "Public URL is healthy (/health 200)"
+            break
+        }
+        $probeError = "$probe".Trim()
+        Write-Note "公网地址没生效（$probeError），换一条隧道重试" "Tunnel URL not reachable ($probeError); trying a new tunnel"
+        try { $lastError = (Get-Content $TunnelErr -Tail 4 -ErrorAction Stop) -join " | " } catch { }
+        if ($tunnel -and -not $tunnel.HasExited) { Stop-Tree $tunnel.Id }
+        $tunnel = $null
+        $url = $null
+    }
+
+    # ---------- 2b. Cloudflare 不可用时的兜底：Serveo（借本机 ssh，免费匿名隧道）----------
+    if ($tunnelKind -ne "named") { $tunnelKind = "cloudflare" }
+    $sshTunnel = $null
+    if (-not $url) {
+        $sshExe = @(
+            "C:\Program Files\Git\usr\bin\ssh.exe",
+            "C:\Windows\System32\OpenSSH\ssh.exe"
+        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if (-not $sshExe) {
+            $cmd = Get-Command ssh -ErrorAction SilentlyContinue
+            if ($cmd) { $sshExe = $cmd.Source }
+        }
+        if ($sshExe) {
+            Write-Note "Cloudflare 临时隧道不可用，改用 Serveo 兜底（本机 ssh）" "Cloudflare quick tunnel failed; falling back to Serveo (local ssh)"
+            $ServeoOut = Join-Path $LogDir "serveo.out.log"
+            $ServeoErr = Join-Path $LogDir "serveo.err.log"
+            Remove-Item $ServeoOut, $ServeoErr -ErrorAction SilentlyContinue
+            $sshTunnel = Start-Process -FilePath $sshExe `
+                -ArgumentList @("-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL",
+                    "-R", "80:localhost:$Port", "serveo.net") `
+                -WorkingDirectory $ProjectRoot -NoNewWindow `
+                -RedirectStandardOutput $ServeoOut -RedirectStandardError $ServeoErr -PassThru
+            $serveoUrl = $null
+            $deadline = (Get-Date).AddSeconds(40)
+            while ((Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+                foreach ($f in @($ServeoOut, $ServeoErr)) {
+                    if (-not (Test-Path $f)) { continue }
+                    try { $text = Get-Content $f -Raw -ErrorAction Stop } catch { continue }
+                    if (-not $text) { continue }
+                    $m = [regex]::Match($text, 'https://[A-Za-z0-9-]+\.serveousercontent\.com')
+                    if ($m.Success) { $serveoUrl = $m.Value; break }
+                }
+                if ($serveoUrl) { break }
+                if ($sshTunnel.HasExited) { break }
+            }
+            if ($serveoUrl) {
+                $url = $serveoUrl.Trim()
+                Write-Step "验证公网地址（Serveo）..." "Verifying the public URL (Serveo)..."
+                $probe = $null
+                try {
+                    $probe = (& $VenvPython -c $probeCode $url 2>&1 | Select-Object -Last 1)
+                } catch { }
+                if ("$probe".Trim() -eq "200") {
+                    Write-Step "公网访问正常（/health 200，通过 Serveo）" "Public URL is healthy (/health 200 via Serveo)"
+                    $tunnelKind = "serveo"
+                } else {
+                    Write-Note "Serveo 验证失败（$("$probe".Trim())）" "Serveo verification failed ($("$probe".Trim()))"
+                    if ($sshTunnel -and -not $sshTunnel.HasExited) { Stop-Tree $sshTunnel.Id }
+                    $sshTunnel = $null
+                    $url = $null
+                }
+            } else {
+                if ($sshTunnel -and -not $sshTunnel.HasExited) { Stop-Tree $sshTunnel.Id }
+                $sshTunnel = $null
+            }
+        } else {
+            Write-Note "本机没有 ssh，Serveo 兜底也用不了" "No ssh found; Serveo fallback unavailable"
+        }
     }
 
     if (-not $url) {
         $hint = ""
         if ($lastError -match "429|Tunnelstore") {
-            $hint = "`nCloudflare 现在对免费临时隧道限流了（429 Tunnelstore request failed）——同一条网络短时间内建了太多次隧道。" +
+            $hint = "`nCloudflare 对免费临时隧道限流了（429 Tunnelstore request failed）——限流按「出口公网 IP」算，校园网/Wi-Fi 的出口常被很多人共用，过几分钟再点往往还是 429；把电脑切到手机热点（换一个出口 IP）再双击本启动器通常立刻就能建起 Cloudflare 隧道，有自己域名则可改用 named tunnel 彻底避开限流。" +
                     "`n  ① 过几分钟再点一次；② 换手机热点再试；③ 实在急就先在局域网演示（http://<本机IP>:$Port/）。"
+        } elseif ($probeError -match "dns") {
+            $hint = "`nCloudflare 给了临时地址，但域名解析不出来（NXDOMAIN）——这是 Cloudflare 临时隧道那一侧没把域名放出来。" +
+                    "`n  ① 过几分钟再点一次（我刚重试了 3 条都不通）；② 换手机热点再试；③ 实在急就先在局域网演示（http://<本机IP>:$Port/）。"
         }
-        throw "没能建起公网隧道。$hint`n最后一段 cloudflared 输出：$lastError`n详见：$TunnelErr"
-    }
-    $url = $url.Trim()
-
-    # ---------- 3. 从公网侧验一次 ----------
-    Write-Step "验证公网地址..." "Verifying the public URL..."
-    $probe = $null
-    try {
-        $probe = (& $VenvPython -c @"
-import sys, time
-try:
-    import httpx
-except Exception as exc:
-    print('ERR no-httpx ' + type(exc).__name__)
-    raise SystemExit(0)
-url = sys.argv[1] + '/health'
-last = 'timeout'
-for _ in range(12):
-    try:
-        print(httpx.get(url, timeout=25.0).status_code)
-        break
-    except Exception as exc:
-        last = type(exc).__name__
-        time.sleep(5)
-else:
-    print('ERR ' + last)
-"@ $url 2>&1 | Select-Object -Last 1)
-    } catch { }
-    if ("$probe".Trim() -eq "200") {
-        Write-Step "公网访问正常（/health 200）" "Public URL is healthy (/health 200)"
-    } else {
-        Write-Note "公网探测返回 '$probe'，隧道可能还在生效，浏览器刷新几次即可" "Public probe returned '$probe' - the tunnel may still be propagating; refresh the browser"
+        throw "没能建起可用的公网隧道。$hint`n最后一段 cloudflared 输出：$lastError`n详见：$TunnelErr"
     }
 
     # ---------- 4. 记录状态、展示地址 ----------
     Set-Content -Path $UrlFile -Value $url -Encoding UTF8
     [ordered]@{
         server_pid  = if ($server) { $server.Id } else { 0 }
-        tunnel_pid  = $tunnel.Id
+        tunnel_pid  = if ($tunnel) { $tunnel.Id } elseif ($sshTunnel) { $sshTunnel.Id } else { 0 }
+        tunnel_kind = $tunnelKind
         model_pid   = if ($model) { $model.Id } else { 0 }
         heartbeat_pid = if ($heartbeat) { $heartbeat.Id } else { 0 }
         url         = $url
@@ -422,6 +578,11 @@ else:
     Write-Host "  公网地址（已复制到剪贴板）" -ForegroundColor White
     Write-Host "  $url" -ForegroundColor Green
     Write-Host "================================================================" -ForegroundColor DarkGray
+    if ($tunnelKind -eq "serveo") {
+        Write-Host "  通道     Serveo 兜底（Cloudflare 临时隧道暂时不可用）" -ForegroundColor Yellow
+    } elseif ($tunnelKind -eq "named") {
+        Write-Host "  通道     固定域名 named tunnel（$NamedTunnel）——地址不会变" -ForegroundColor Green
+    }
     Write-Host "  入口     $url（访客按钮在登录页，只开放问答）" -ForegroundColor Gray
     $credFile = Join-Path $LogDir "credentials.txt"
     if (Test-Path $credFile) {
@@ -457,7 +618,8 @@ else:
 
     # ---------- 5. 守着，直到窗口被关 / Ctrl+C / 任一进程退出 ----------
     while ($true) {
-        if ($tunnel.HasExited) { Write-Note "隧道进程已退出，演示结束" "The tunnel process exited - demo finished"; break }
+        if ($tunnel -and $tunnel.HasExited) { Write-Note "隧道进程已退出，演示结束" "The tunnel process exited - demo finished"; break }
+        if ($sshTunnel -and $sshTunnel.HasExited) { Write-Note "Serveo 隧道进程已退出，演示结束" "The Serveo tunnel process exited - demo finished"; break }
         if ($server -and $server.HasExited) { Write-Note "本地服务已退出，演示结束" "The local service exited - demo finished"; break }
         if ($model -and $model.HasExited) { Write-Note "本地模型进程已退出，演示结束" "The local model process exited - demo finished"; break }
         if ($heartbeat -and $heartbeat.HasExited) {
@@ -471,6 +633,7 @@ finally {
     Write-Host ""
     Write-Step "正在清理..." "Stopping everything..."
     if ($tunnel -and $tunnel.Id) { Stop-Tree $tunnel.Id }
+    if ($sshTunnel -and $sshTunnel.Id) { Stop-Tree $sshTunnel.Id }
     if ($server -and $server.Id) { Stop-Tree $server.Id }
     if ($model -and $model.Id) { Stop-Tree $model.Id }
     if ($heartbeat -and $heartbeat.Id) { Stop-Tree $heartbeat.Id }

@@ -31,6 +31,11 @@ from ..logging_setup import get_logger
 logger = get_logger("insights.analytics")
 
 _PUNCT = re.compile(r"[\s\u3000？?！!。，,、；;：:“”\"'（）()【】\[\]…·.]+")
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+#: 这些原因不是"知识库缺文件"：跑题是设计内拒答，llm_error 是模型/网络故障
+_NOT_A_GAP_REASONS = frozenset({"off_topic", "llm_error"})
+#: --recheck 重判为这些原因时，说明「按现在的索引其实答得上」，不再算缺口
+_RECHECK_ANSWERABLE = frozenset({"claim_unsupported", "ok", "answered"})
 _DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})$")
 
 
@@ -113,6 +118,12 @@ def normalize_question(text: object) -> str:
     return _PUNCT.sub("", text).lower()
 
 
+def is_noise_question(text: object) -> bool:
+    """纯拉丁字符/数字的短串（sdjaj、asdf、1）基本是试输入，不算知识缺口。"""
+    sample = "".join(str(text or "").split())
+    return len(sample) <= 2 or not _CJK.search(sample)
+
+
 def _department_ids(record: Mapping[str, Any], directory: DepartmentDirectory) -> list[str]:
     explicit = record.get("departments")
     if isinstance(explicit, list) and explicit:
@@ -149,6 +160,12 @@ def summarize(
     question_counter: Counter[str] = Counter()
     question_sample: dict[str, str] = {}
     question_refused: Counter[str] = Counter()
+    # 每个问题「最近一次」的结果：记录按时间升序读入，后写覆盖先写
+    question_last_refused: dict[str, bool] = {}
+    question_last_ts: dict[str, str] = {}
+    question_last_reason: dict[str, str] = {}
+    # --recheck 重判过且「按现在索引答得上」的问题，不再算缺口
+    question_recheck_ok: set[str] = set()
     question_depts: dict[str, set[str]] = defaultdict(set)
     per_dept: dict[str, dict[str, Any]] = {}
     unmatched = 0
@@ -170,6 +187,18 @@ def summarize(
             question_sample.setdefault(key, question)
             if is_refused:
                 question_refused[key] += 1
+            question_last_refused[key] = is_refused
+            question_last_ts[key] = str(record.get("_ts") or "")
+            # qa.jsonl 里叫 refusal_reason；老日志（早于该字段）为空
+            question_last_reason[key] = str(
+                record.get("recheck_reason")
+                or record.get("refusal_reason")
+                or record.get("reason")
+                or ""
+            )
+            recheck = str(record.get("recheck_reason") or "")
+            if recheck in _RECHECK_ANSWERABLE:
+                question_recheck_ok.add(key)
 
         dept_ids = _department_ids(record, directory)
         if not dept_ids:
@@ -185,6 +214,7 @@ def summarize(
                     "refused": 0,
                     "questions": Counter(),
                     "refused_questions": Counter(),
+                    "last_refused": {},
                 },
             )
             bucket["count"] += 1
@@ -192,6 +222,7 @@ def summarize(
                 bucket["refused"] += 1
                 bucket["refused_questions"][key] += 1
             bucket["questions"][key] += 1
+            bucket["last_refused"][key] = is_refused
 
     department_rows: list[dict[str, Any]] = []
     for bucket in sorted(per_dept.values(), key=lambda item: (-item["count"], item["name"])):
@@ -199,7 +230,11 @@ def summarize(
             {
                 "question": question_sample.get(key, key),
                 "count": count,
-                "refused": question_refused.get(key, 0) > 0,
+                # 只要窗口内拒答过就标「曾未答上」，现在能答了也还在标，
+                # 所以看板标注必须用「最近一次」的结果，历史次数另给 refused_count
+                "refused": bool(bucket["last_refused"].get(key, False)),
+                "refused_count": question_refused.get(key, 0),
+                "last_ts": question_last_ts.get(key, ""),
             }
             for key, count in bucket["questions"].most_common(5)
         ]
@@ -229,20 +264,29 @@ def summarize(
         {
             "question": question_sample.get(key, key),
             "count": count,
-            "refused": question_refused.get(key, 0) > 0,
+            "refused": bool(question_last_refused.get(key, False)),
+            "refused_count": question_refused.get(key, 0),
+            "last_ts": question_last_ts.get(key, ""),
             "departments": sorted(question_depts.get(key, set())),
         }
         for key, count in question_counter.most_common(max(1, top_n))
     ]
 
+    # 已经是「上次问就能答上」的问题不算缺口，不再挂进补料清单
     refused_questions = [
         {
             "question": question_sample.get(key, key),
             "count": count,
             "departments": sorted(question_depts.get(key, set())),
+            "last_ts": question_last_ts.get(key, ""),
         }
-        for key, count in question_refused.most_common(max(1, min(top_n, 10)))
-    ]
+        for key, count in question_refused.most_common()
+        if question_last_refused.get(key, False)
+        and key not in question_recheck_ok
+        # 跑题拒答、模型故障都不是"缺文件"，纯试输入的拉丁短串也不是
+        and question_last_reason.get(key) not in _NOT_A_GAP_REASONS
+        and not is_noise_question(question_sample.get(key, key))
+    ][: max(1, min(top_n, 10))]
 
     return {
         "window_days": max(1, days),
@@ -311,10 +355,10 @@ def weekly_markdown(
         lines.append("## 二、被问最多的问题")
         lines.append("")
         if row.get("top_questions"):
-            lines.append("| # | 次数 | 问题 | 是否未答上 |")
+            lines.append("| # | 次数 | 问题 | 最近是否未答上 |")
             lines.append("|---|---|---|---|")
             for index, item in enumerate(row["top_questions"], start=1):
-                flag = "是" if item.get("refused") else ""
+                flag = "是" if item.get("refused") else ("已能作答" if int(item.get("refused_count") or 0) else "")
                 lines.append(f"| {index} | {item.get('count')} | {_truncate(str(item.get('question', '')))} | {flag} |")
         else:
             lines.append("本期没有指向本部门的咨询。")
@@ -349,7 +393,7 @@ def weekly_markdown(
         lines.append("")
 
     if summary.get("refused_questions"):
-        lines.append("## 四、被拒答的问题（知识库可能缺料）")
+        lines.append("## 四、最近一次仍被拒答的问题（知识库可能缺料）")
         lines.append("")
         for item in summary["refused_questions"]:
             lines.append(f"- {_truncate(str(item.get('question', '')), 60)}（{item.get('count')} 次）")

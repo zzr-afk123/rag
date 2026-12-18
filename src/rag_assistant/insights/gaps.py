@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any, Sequence
 
 from ..departments import DepartmentDirectory
-from .analytics import _department_ids, _truncate, normalize_question
+from .analytics import _department_ids, _truncate, is_noise_question, normalize_question
 
 #: 每条缺口最多保留几种原始问法（超过只留最高频的）
 _MAX_WORDINGS = 3
@@ -30,6 +30,8 @@ _HOT_COUNT = 3
 _NUMBER_HINT = ("多久", "多少", "几天", "几小时", "几个", "几年", "比例", "金额", "时限")
 #: 寒暄/测试类提问拒答了也不算"知识缺口"，列进去只会稀释清单
 _SMALL_TALK = {"hi", "hello", "hey", "你好", "您好", "在吗", "在不在", "测试", "test", "1"}
+#: --recheck 重判为这几种时，说明「按现在的索引其实答得上」，不该再让部门补文件
+_RECHECK_ANSWERABLE = frozenset({"claim_unsupported", "ok", "answered"})
 
 
 def _hint(question: str, count: int) -> str:
@@ -56,6 +58,23 @@ def collect_gaps(
     moment = now or datetime.now()
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     ignored = 0
+    ignored_offtopic = 0
+    ignored_error = 0
+    recovered: set[str] = set()
+
+    # 记录按时间升序进来，后写覆盖先写 → 得到每个问题「最近一次」是否被拒
+    latest_refused: dict[str, bool] = {}
+    # recheck_reason 来自 scripts/backfill_qa_reason.py --recheck：
+    # 拿「现在的索引」重判过，claim_unsupported 表示检索其实找得到依据，只是当时生成没接住
+    recheck_ok: set[str] = set()
+    for record in records:
+        question = str(record.get("question") or "").strip()
+        key = normalize_question(question)
+        if key:
+            latest_refused[key] = bool(record.get("refused"))
+            recheck = str(record.get("recheck_reason") or "")
+            if recheck in _RECHECK_ANSWERABLE:
+                recheck_ok.add(key)
 
     for record in records:
         if not record.get("refused"):
@@ -68,6 +87,27 @@ def collect_gaps(
             continue
         if normalized in _SMALL_TALK or len(normalized) <= 2:
             ignored += 1
+            continue
+        reason = str(
+            record.get("recheck_reason")
+            or record.get("refusal_reason")
+            or record.get("reason")
+            or ""
+        )
+        if reason == "off_topic":
+            # 跑题被拒答，说明它本就不在制度知识库里，不是缺文件
+            ignored_offtopic += 1
+            continue
+        if reason == "llm_error":
+            # 模型/网络故障，跟知识库缺不缺文件无关
+            ignored_error += 1
+            continue
+        if is_noise_question(question):
+            ignored += 1
+            continue
+        if normalized in recheck_ok or latest_refused.get(normalized) is False:
+            # 以前答不上，最近一次已经答上了：不算缺口，别再让部门去补文件
+            recovered.add(normalized)
             continue
         depts = _department_ids(record, directory)
         dept_id = depts[0] if depts else ""
@@ -137,6 +177,9 @@ def collect_gaps(
         "unique_refused": len(items),
         "unmatched_count": sum(item["count"] for item in unmatched),
         "ignored_smalltalk": ignored,
+        "ignored_offtopic": ignored_offtopic,
+        "ignored_error": ignored_error,
+        "recovered_questions": len(recovered),
         "departments": departments,
         "unmatched": unmatched[:_MAX_ITEMS_PER_DEPT],
         "items": items,
@@ -167,10 +210,25 @@ def gaps_markdown(
         f"去重后 **{report.get('unique_refused', 0)}** 个问题；"
         f"其中 {report.get('unmatched_count', 0)} 次未能定位到部门。"
     )
+    recovered = int(report.get("recovered_questions") or 0)
+    if recovered:
+        lines.append("")
+        lines.append(
+            f"另有 {recovered} 个问题以前答不上、最近一次已经能答上（多为补文件或调阈值后修复），"
+            "不计入本次缺口。"
+        )
     ignored = int(report.get("ignored_smalltalk") or 0)
     if ignored:
         lines.append("")
         lines.append(f"另有 {ignored} 次寒暄/测试类提问被拒答，不计入缺口。")
+    offtopic = int(report.get("ignored_offtopic") or 0)
+    if offtopic:
+        lines.append("")
+        lines.append(f"另有 {offtopic} 次与制度无关的跑题提问被拒答，不计入缺口。")
+    errored = int(report.get("ignored_error") or 0)
+    if errored:
+        lines.append("")
+        lines.append(f"另有 {errored} 次因模型/网络故障被记为拒答，不计入缺口。")
     lines.append("")
     lines.append("> 用法：按部门把下面的问题分派给对应科室，补充文件或条款后")
     lines.append("> 拖到部门看板上传即可入库；问题消失即说明缺口补上了。")

@@ -33,6 +33,7 @@ from ...config import Settings
 from ...departments import DepartmentDirectory
 from ...exceptions import IndexBusyError, ManifestError
 from ...ingestion.manifest import load_manifest
+from ...ingestion.models import make_doc_id
 from ...insights import (
     collect_gaps,
     dept_slice,
@@ -515,7 +516,8 @@ def recent_uploads(
 
     payload = []
     for path in files[:limit]:
-        entry = indexed.get(f"{_UPLOAD_DIR}/{path.name}")
+        rel_path = f"{_UPLOAD_DIR}/{path.name}"
+        entry = indexed.get(rel_path)
         stat = path.stat()
         payload.append(
             {
@@ -523,11 +525,73 @@ def recent_uploads(
                 "size": stat.st_size,
                 "mtime": stat.st_mtime,
                 "indexed": entry is not None,
+                "doc_id": make_doc_id(rel_path) if entry is not None else None,
                 "chunks": entry.chunks if entry else 0,
                 "indexed_at": entry.indexed_at if entry else None,
             }
         )
     return {"files": payload, "upload_dir": str(root)}
+
+
+@router.get("/dept/documents", summary="已入库文档列表（可删除）")
+def documents(
+    limit: int = Query(100, ge=1, le=500),
+    settings: Settings = Depends(get_settings_dep),
+) -> dict:
+    """列出清单里的所有文档，供"删除入库文档"使用。
+
+    只读清单（不碰向量库），所以很轻；按入库时间倒序，最近上传的排前面。
+    """
+    try:
+        manifest = load_manifest(settings.manifest_path)
+    except ManifestError as exc:
+        raise HTTPException(status_code=500, detail=f"清单读取失败：{exc}") from exc
+
+    rows = []
+    for doc_id, entry in manifest.docs.items():
+        rows.append(
+            {
+                "doc_id": doc_id,
+                "doc_name": entry.doc_name,
+                "rel_path": entry.rel_path,
+                "chunks": entry.chunks,
+                "size_bytes": entry.size_bytes,
+                "indexed_at": entry.indexed_at,
+                "uploaded": entry.rel_path.startswith(f"{_UPLOAD_DIR}/"),
+            }
+        )
+    rows.sort(key=lambda row: str(row.get("indexed_at") or ""), reverse=True)
+    return {
+        "documents": rows[:limit],
+        "total": len(rows),
+        "chunks": sum(int(row["chunks"]) for row in rows),
+    }
+
+
+@router.delete("/dept/documents/{doc_id}", summary="删除一篇已入库文档")
+def delete_document(
+    doc_id: str,
+    with_file: bool = Query(False, description="同时删除 data/raw 下的源文件"),
+    kb: KnowledgeBase = Depends(get_kb),
+) -> dict:
+    """从索引里删除文档（向量 + BM25 + 清单），可选连源文件一起删。
+
+    删除是不可逆操作，前端必须二次确认；同步任务正在跑时返回 409。
+    """
+    try:
+        result = kb.delete_document(doc_id, remove_file=with_file)
+    except ManifestError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IndexBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    logger.info(
+        "老师删除入库文档：%s（%s），chunks=%d，源文件%s",
+        result["doc_name"],
+        result["rel_path"],
+        result["chunks_deleted"],
+        "已删除" if result["file_removed"] else "保留",
+    )
+    return result
 
 
 def _brand(settings: Settings) -> dict[str, object]:

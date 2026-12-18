@@ -27,7 +27,7 @@
 ### A. 离线复跑（推荐先做这一步）
 
 ```powershell
-# 一条命令：建 .venv → 装依赖 → 建演示账号 → 跑全量测试（默认 583 项）
+# 一条命令：建 .venv → 装依赖 → 建演示账号 → 跑全量测试（默认 590 项）
 .\verify.bat          # 或双击「验收.bat」
 ```
 
@@ -38,7 +38,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe scripts\manage_users.py init --weak-demo-passwords
 $env:RAG_FORCE_MOCK="1"
-.\.venv\Scripts\python.exe -m pytest        # 预期：583 passed（约 1–3 分钟）
+.\.venv\Scripts\python.exe -m pytest        # 预期：590 passed（约 1–3 分钟）
 ```
 
 > 不要再加 `-q`：`pyproject.toml` 的 `addopts` 里已经有一个 `-q`，两个会变成 `-qq` 把汇总行吞掉。
@@ -171,7 +171,7 @@ rag-assistant/
 │     ├─ console.html        # 运维台（索引状态、同步、手机地址）
 │     ├─ logo.svg            # 自绘品牌标识（示意，可替换为授权校徽）
 │     └─ manifest.webmanifest # 手机"添加到主屏"用
-└─ tests/                    # 491 个用例，全部离线可跑
+└─ tests/                    # 590 个用例，全部离线可跑
 ```
 
 ---
@@ -505,6 +505,19 @@ Hit@1=0.875  Hit@3=1.000  MRR=0.938
 - 虚线框下方按修改时间倒序列出最近上传的文件，并用 manifest 标注"已入库 / N 片段"，
   避免"传了但没索引"的黑盒感。
 
+**同名文件的「覆盖」是常驻提示**：冲突时不只在上传行上闪一个按钮——那张行会被
+下一次列表刷新重绘掉——而是在卡片顶部留一条黄条，列出所有待处理的同名文件，
+点「覆盖」或「跳过」才消失。刷新页面也不会丢（列表在内存里，重新拖同一个文件会重新提示）。
+
+**删除入库文档**：看板下方「已入库文档」列出清单里的每一篇（含内置语料与上传件），
+每行一个「删除」。删除会同时清掉向量、BM25、清单三条记录，**立刻**从检索里消失
+（同步删完会触发一次缓存清理，之前命中的答案缓存也一并失效）。
+
+- 默认只删索引，`data/raw` 里的源文件保留，方便复核或再次入库；
+- 勾选「连源文件」时才真正删磁盘上的文件（路径必须在 `raw_dir` 内，否则拒绝）；
+- 删除与同步共用同一把跨进程任务锁：同步正在跑时返回 **409**，等它结束再删；
+- 删除不可逆，页面用两次 `confirm` 确认（第一次确认删索引，第二次问要不要连文件）。
+
 **周报**：`report.*` 每周固定时刻把"本部门被问了什么"发给部门联系人（邮箱取自
 `departments.yaml`）。默认 `enabled=false` 且 `dry_run=true`——只写 `.eml/.md` 到
 `logs/outbox/`，用邮件客户端打开即可预览，确认后再关 dry_run、配 SMTP。
@@ -574,6 +587,8 @@ uvicorn rag_assistant.api.main:app --host 127.0.0.1 --port 8000
 | GET | `/dept/status` | 周报定时任务状态（下次触发、dry_run） |
 | POST | `/dept/upload?name=xxx.pdf` | 上传文件入库（请求体即文件字节）：415 类型不支持、409 同名、413 超限、429 太频繁 |
 | GET | `/dept/uploads?limit=8` | 最近上传的文件与入库状态（manifest 标注已入库/片段数） |
+| GET | `/dept/documents` | 已入库文档清单（doc_id / 片段数 / 来源：上传还是内置） |
+| DELETE | `/dept/documents/{doc_id}?with_file=false` | 删除一篇入库文档（向量 + BM25 + 清单）；`with_file=true` 连 `data/raw` 源文件一起删；同步中返回 409 |
 | POST | `/dept/sync` | 触发增量同步（忙时返回当前任务，不报 409） |
 | GET | `/dept/sync/{job_id}` | 同步任务状态；结束后附知识库规模，供上传后轮询 |
 | GET | `/login` | 登录页（学号/工号 + 密码，或访客进入） |
@@ -715,6 +730,13 @@ cloudflared/Nginx 带 `X-Forwarded-Proto: https` 转发进来的）时，Cookie 
 两者分母不同；逐句支持率需要日志里有 `claims_support`（旧日志没这个字段时显示"—"）。
 离线评测那块读的是一份固定题集的报告（`reports/eval-*.md` 最新一份），
 和上面这些线上日志不是一回事，别混着看。
+
+**看板上的"未答上"按最近一次提问算**：高频问题列表里的标注取该问题**最后一次**的结果——
+某个问题以前因为缺文件/阈值被拒答过，现在能答了，就显示"已能作答"，
+历史次数留在提示里（`未答上 2/40 次`）备查；"需要补料的问题"只列**最近一次仍被拒答**的，
+并且排除跑题提问（`off_topic`）、模型/网络故障（`llm_error`）和纯字母试输入（`sdjaj`）。
+早期日志没记 `refusal_reason`，可以跑 `python scripts/backfill_qa_reason.py --all`
+离线重放检索把原因补齐（只加字段，原文件自动备份成 `*.bak-<时间戳>`）。
 
 维护动作都在页面上：**立即同步**（增量）、**重建索引**（二次确认）、
 **导出补料清单**（Markdown，按部门分派）、**导出周报**（Excel，五张表）。
@@ -1367,7 +1389,7 @@ uvicorn rag_assistant.api.main:app --host 0.0.0.0 --port 8000
 ```powershell
 pip install -r requirements-dev.txt
 python scripts\manage_users.py init --weak-demo-passwords   # 干净检出后先建账号库，见下
-python -m pytest            # 46 个用例文件 · 583 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
+python -m pytest            # 47 个用例文件 · 590 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
 ```
 
 两条与"能不能跑起来"直接相关的约定：
@@ -1570,4 +1592,3 @@ python -m pytest            # 46 个用例文件 · 583 passed · 本机 CI 模�
 4. **公开集只测检索，端到端没法测**：T2Ranking 没有本项目的分块/阈值/拒答闸门，
    也 golden answer 不可用（只有段落 id），所以 §9.7 那张表替代不了第 1 条。
 5. **文档级可见性**（§13-12）：制度库分部门之后迟早要面对"这份只对财务部可见"。
-

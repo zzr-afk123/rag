@@ -211,7 +211,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { timer: null, qualityDays: 7 };
+const state = { timer: null, qualityDays: 7, seen: {}, busy: {} };
 
 function esc(text) {
   return String(text == null ? '' : text).replace(/[&<>"']/g, (c) => ({
@@ -452,30 +452,75 @@ function renderEvents(data) {
 }
 
 async function refreshLive() {
+  if (state.busy.live) return;
+  state.busy.live = true;
   try {
     const data = await api('/console/live');
     $('authbox').classList.remove('show');
     renderLive(data);
-    $('clock').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   } catch (err) {
     $('pillOnline').textContent = '连接异常';
     $('pillOnline').className = 'pill bad';
+  } finally {
+    state.busy.live = false;
   }
 }
 
+// 只有数据真的变了才重画，避免每 5 秒把整块 DOM 拆了重建（肉眼看就是"卡"）
+function changed(key, data) {
+  const text = JSON.stringify(data);
+  if (state.seen[key] === text) return false;
+  state.seen[key] = text;
+  return true;
+}
+
 async function refreshSystem() {
-  try { renderSystem(await api('/console/system')); } catch { /* 顶部已有提示 */ }
+  if (state.busy.system) return;
+  state.busy.system = true;
+  try {
+    const data = await api('/console/system');
+    if (changed('system', data)) renderSystem(data);
+  } catch (err) {
+    /* 顶部已有提示 */
+  } finally {
+    state.busy.system = false;
+  }
 }
 
 async function refreshQuality() {
+  if (state.busy.quality) return;
+  state.busy.quality = true;
   try {
-    renderQuality(await api(`/console/quality?days=${state.qualityDays}`));
-    renderTop(await api(`/console/top?days=${state.qualityDays}&limit=6`));
-  } catch { /* 顶部已有提示 */ }
+    // 两个请求并发，别串行等两次往返
+    const [quality, top] = await Promise.all([
+      api(`/console/quality?days=${state.qualityDays}`),
+      api(`/console/top?days=${state.qualityDays}&limit=6`),
+    ]);
+    if (changed('quality', quality)) renderQuality(quality);
+    if (changed('top', top)) renderTop(top);
+  } catch (err) {
+    /* 顶部已有提示 */
+  } finally {
+    state.busy.quality = false;
+  }
 }
 
 async function refreshEvents() {
-  try { renderEvents(await api('/console/events?limit=20')); } catch { /* 忽略 */ }
+  if (state.busy.events) return;
+  state.busy.events = true;
+  try {
+    const data = await api('/console/events?limit=20');
+    if (changed('events', data)) renderEvents(data);
+  } catch (err) {
+    /* 忽略 */
+  } finally {
+    state.busy.events = false;
+  }
+}
+
+// 时钟自己走，别搭在轮询上（原来每 5 秒才跳一次，看着像卡住）
+function tickClock() {
+  $('clock').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 
 function downloadBlob(url, filename) {
@@ -536,14 +581,23 @@ $('openLogs').addEventListener('click', () => {
   refreshEvents();
 });
 
+tickClock();
+setInterval(tickClock, 1000);
 refreshLive();
 refreshSystem();
 refreshQuality();
 refreshEvents();
-setInterval(refreshLive, 5000);
-setInterval(refreshSystem, 15000);
-setInterval(refreshQuality, 30000);
-setInterval(refreshEvents, 30000);
+// 四个轮询错开，别在整 30 秒叠成一阵；页面不可见时停掉，回来立刻补一次
+setInterval(() => { if (!document.hidden) refreshLive(); }, 5000);
+setInterval(() => { if (!document.hidden) refreshSystem(); }, 17000);
+setInterval(() => { if (!document.hidden) refreshQuality(); }, 29000);
+setInterval(() => { if (!document.hidden) refreshEvents(); }, 43000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  tickClock();
+  refreshLive();
+  refreshSystem();
+});
 </script>
 <script src="/static/auth-nav.js"></script>
 </body>

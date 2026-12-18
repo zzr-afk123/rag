@@ -75,6 +75,51 @@ def test_collect_gaps_groups_and_sorts(tmp_path: Path) -> None:
     assert report["items"][-1]["dept_id"] == ""
 
 
+def test_recovered_questions_are_not_gaps(tmp_path: Path) -> None:
+    """补完文件后问题答得上了，补料清单里就不该再出现。"""
+    now = datetime(2026, 11, 11, 9, 0, 0)
+    path = tmp_path / "logs" / "qa.jsonl"
+    write_records(
+        path,
+        [
+            {"ts": "2026-11-10T09:00:00", "question": "复学要交什么材料？", "refused": True, "departments": ["jwc"]},
+            {"ts": "2026-11-10T11:00:00", "question": "复学要交什么材料？", "refused": False, "departments": ["jwc"]},
+            {"ts": "2026-11-10T12:00:00", "question": "图书馆能借几本书？", "refused": True, "departments": ["lib"]},
+        ],
+    )
+    records = load_records(tmp_path / "logs", days=30, now=now)
+    report = collect_gaps(records, directory=DepartmentDirectory.load(REPO_DEPARTMENTS), days=30, now=now)
+
+    assert report["recovered_questions"] == 1
+    assert [item["question"] for item in report["items"]] == ["图书馆能借几本书？"]
+    markdown = gaps_markdown(report)
+    assert "最近一次已经能答上" in markdown
+
+
+def test_offtopic_and_noise_are_not_gaps(tmp_path: Path) -> None:
+    """跑题拒答、纯字母试输入都不该出现在补料清单里。"""
+    now = datetime(2026, 11, 11, 9, 0, 0)
+    path = tmp_path / "logs" / "qa.jsonl"
+    write_records(
+        path,
+        [
+            {"ts": "2026-11-10T09:00:00", "question": "郑州天气怎么样", "refused": True, "reason": "off_topic"},
+            {"ts": "2026-11-10T09:01:00", "question": "sdjaj", "refused": True, "reason": "below_threshold"},
+            {"ts": "2026-11-10T09:01:30", "question": "食堂几点开饭", "refused": True, "reason": "llm_error"},
+            {"ts": "2026-11-10T09:02:00", "question": "图书馆能借几本书？", "refused": True, "reason": "below_threshold"},
+        ],
+    )
+    records = load_records(tmp_path / "logs", days=30, now=now)
+    report = collect_gaps(records, directory=DepartmentDirectory.load(REPO_DEPARTMENTS), days=30, now=now)
+
+    assert [item["question"] for item in report["items"]] == ["图书馆能借几本书？"]
+    assert report["ignored_offtopic"] == 1
+    assert report["ignored_error"] == 1
+    assert report["ignored_smalltalk"] == 1
+    markdown = gaps_markdown(report)
+    assert "跑题提问" in markdown
+
+
 def test_gaps_markdown_has_sections_and_hint() -> None:
     now = datetime(2026, 11, 11, 9, 0, 0)
     path_rows = [

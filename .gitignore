@@ -29,3 +29,6 @@ models/
 # 外部数据集与评测产物（用 scripts/fetch_t2ranking.py 拉取，不入库）
 data/external/
 *.parquet
+
+# 运行时上传的文件（老师拖进来的），不入库
+data/raw/uploads/

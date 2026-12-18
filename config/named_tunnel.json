@@ -1,0 +1,6 @@
+{
+  "tunnel": "ragzzdx",
+  "hostname": "ragzzdx.bond",
+  "aliases": ["rag.ragzzdx.bond"],
+  "note": "cloudflared named tunnel；地址固定，不受 trycloudflare 的 429 限流影响。删掉本文件即回到临时隧道。"
+}

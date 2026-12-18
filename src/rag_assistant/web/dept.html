@@ -125,6 +125,7 @@
     background: var(--gold-soft); color: #8a6a24; margin-left: 6px; vertical-align: 1px;
   }
   .tag.bad { background: #fdecec; color: var(--danger); }
+  .tag.ok { background: #e9f6ee; color: var(--ok); }
 
   .empty { color: var(--muted); font-size: 13px; padding: 14px 2px; }
   .detail {
@@ -193,6 +194,33 @@
     flex: none; border: 0; background: transparent; color: var(--brand);
     font: inherit; font-size: 11.5px; cursor: pointer; text-decoration: underline; padding: 0;
   }
+  .conflict {
+    margin-top: 10px; padding: 10px 12px; border: 1px solid #f0d9a8;
+    background: #fffaf0; border-radius: 10px; font-size: 12.5px;
+  }
+  .conflict .ctitle { color: var(--warn); font-weight: 600; }
+  .conflict ul { list-style: none; margin: 6px 0 0; padding: 0; }
+  .conflict li { display: flex; gap: 10px; align-items: center; padding: 4px 0; }
+  .conflict .cname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conflict button {
+    flex: none; font: inherit; font-size: 11.5px; padding: 3px 10px; border-radius: 8px;
+    cursor: pointer; border: 1px solid var(--line); background: #fff; color: var(--ink);
+  }
+  .conflict button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .doc-list { list-style: none; margin: 10px 0 0; padding: 0; }
+  .doc-list li {
+    display: flex; gap: 10px; align-items: center; padding: 7px 2px;
+    border-bottom: 1px dashed var(--line); font-size: 12.5px;
+  }
+  .doc-list li:last-child { border-bottom: 0; }
+  .doc-list .dname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .doc-list .dmeta { flex: none; color: var(--muted); font-size: 11.5px; }
+  .doc-list .daction {
+    flex: none; border: 1px solid var(--line); background: #fff; color: var(--danger);
+    font: inherit; font-size: 11.5px; padding: 2px 9px; border-radius: 8px; cursor: pointer;
+  }
+  .doc-list .daction:hover { border-color: var(--danger); background: #fdecec; }
+  .doc-list .daction[disabled] { opacity: .5; cursor: not-allowed; }
 
   @media (max-width: 560px) {
     .dept-row { grid-template-columns: 104px 1fr 64px; }
@@ -253,6 +281,23 @@
       <input id="fileInput" type="file" multiple hidden accept=".pdf,.docx,.md,.txt,.xlsx" />
     </div>
     <ul class="upload-list" id="uploadList" aria-live="polite"></ul>
+    <div class="conflict" id="conflictBar" hidden>
+      <div class="ctitle" id="conflictTitle">同名文件已存在</div>
+      <ul id="conflictList"></ul>
+    </div>
+  </section>
+
+  <section class="card" id="docCard">
+    <div class="upload-head">
+      <div>
+        <h2>已入库文档</h2>
+        <p class="desc">删除后立刻从检索里消失；默认只删索引，勾选「连源文件」才删 data/raw 里的原文件。</p>
+      </div>
+      <div class="actions">
+        <button class="ghost" id="docRefreshBtn" type="button">刷新列表</button>
+      </div>
+    </div>
+    <ul class="doc-list" id="docList" aria-live="polite"></ul>
   </section>
 
   <div class="kpis">
@@ -300,12 +345,12 @@
   <div class="grid">
     <section class="card">
       <h2>高频问题</h2>
-      <p class="desc">去掉标点后字面相同的问题合并计数。</p>
+      <p class="desc">去掉标点后字面相同的问题合并计数；标注按「最近一次提问」的结果，以前答不上、现在能答的会显示为已能作答。</p>
       <ul class="qlist" id="topQuestions"></ul>
     </section>
     <section class="card">
       <h2>需要补料的问题 <button class="ghost mini" id="gapsBtn" type="button">导出补料清单</button></h2>
-      <p class="desc">被拒答的提问：多半是知识库缺文件，或问得太笼统。导出后按部门分派给对应科室补文件。</p>
+      <p class="desc">最近一次仍被拒答的提问：多半是知识库缺文件，或问得太笼统。跑题提问和纯试输入不计入。导出后按部门分派给对应科室补文件。</p>
       <ul class="qlist" id="refusedQuestions"></ul>
     </section>
   </div>
@@ -500,7 +545,7 @@
         html += '<ul class="qlist">';
         summary.top_questions.forEach(function (item) {
           html += '<li><span class="n">' + item.count + '</span><span class="text">'
-            + escapeHtml(item.question) + (item.refused ? '<span class="tag bad">曾未答上</span>' : '') + '</span></li>';
+            + escapeHtml(item.question) + questionFlag(item) + '</span></li>';
         });
         html += '</ul>';
       }
@@ -522,6 +567,20 @@
     return id;
   }
 
+  // 看板标注只看「最近一次」：以前答不上、现在能答了不算缺口
+  function questionFlag(item) {
+    if (!item) return '';
+    var hist = Number(item.refused_count || 0);
+    var ratio = item.count ? '（未答上 ' + hist + '/' + item.count + ' 次）' : '';
+    if (item.refused) {
+      return '<span class="tag bad" title="最近一次提问仍未答上' + ratio + '">最近未答上</span>';
+    }
+    if (hist > 0) {
+      return '<span class="tag ok" title="以前有 ' + hist + ' 次未答上，最近一次已能作答">已能作答</span>';
+    }
+    return '';
+  }
+
   function renderQuestions(data) {
     var top = $('topQuestions');
     top.innerHTML = '';
@@ -535,7 +594,7 @@
         text.appendChild(tag);
       });
       var count = document.createElement('span'); count.className = 'count';
-      count.textContent = item.refused ? '曾未答上' : '';
+      count.innerHTML = questionFlag(item);
       li.appendChild(n); li.appendChild(text); li.appendChild(count);
       top.appendChild(li);
     });
@@ -591,7 +650,7 @@
 
   /* ---------- 上传入库 ---------- */
   var UPLOAD_TYPES = ['.pdf', '.docx', '.md', '.txt', '.xlsx'];
-  var uploadState = { busy: false, lastUploadAt: 0 };
+  var uploadState = { busy: false, lastUploadAt: 0, conflicts: [] };
 
   function sleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
 
@@ -636,20 +695,69 @@
     list.insertBefore(li, list.firstChild);
     return {
       node: li,
-      set: function (kind, text) { badge.className = 'ustate ' + kind; badge.textContent = text; },
-      offerOverwrite: function (file) {
-        var btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'link';
-        btn.textContent = '覆盖';
-        btn.addEventListener('click', async function () {
-          btn.disabled = true;
-          btn.remove();
-          if (await uploadOne(file, true)) await ensureAfterUpload();
-        });
-        li.appendChild(btn);
-      }
+      set: function (kind, text) { badge.className = 'ustate ' + kind; badge.textContent = text; }
     };
+  }
+
+  /* 同名冲突：挂在卡片顶部常驻，不随上传列表重绘消失 */
+  function addConflict(file) {
+    var exists = uploadState.conflicts.some(function (item) {
+      return item.file.name === file.name && item.file.size === file.size;
+    });
+    if (!exists) uploadState.conflicts.push({ file: file, busy: false });
+    renderConflicts();
+  }
+
+  function removeConflict(name, size) {
+    uploadState.conflicts = uploadState.conflicts.filter(function (item) {
+      return !(item.file.name === name && item.file.size === size);
+    });
+    renderConflicts();
+  }
+
+  function renderConflicts() {
+    var bar = $('conflictBar');
+    var list = $('conflictList');
+    var items = uploadState.conflicts;
+    if (!items.length) {
+      bar.hidden = true;
+      list.textContent = '';
+      return;
+    }
+    bar.hidden = false;
+    $('conflictTitle').textContent =
+      '有 ' + items.length + ' 个同名文件已存在，点「覆盖」会替换原文件并重新入库';
+    list.textContent = '';
+    items.forEach(function (item) {
+      var li = document.createElement('li');
+      var name = document.createElement('span');
+      name.className = 'cname';
+      name.textContent = item.file.name + '（' + fmtSize(item.file.size) + '）';
+      var over = document.createElement('button');
+      over.type = 'button';
+      over.className = 'primary';
+      over.textContent = item.busy ? '覆盖中…' : '覆盖';
+      over.disabled = Boolean(item.busy);
+      over.addEventListener('click', async function () {
+        var file = item.file;
+        item.busy = true;
+        renderConflicts();
+        var done = await uploadOne(file, true);
+        removeConflict(file.name, file.size);
+        if (done) await ensureAfterUpload();
+      });
+      var skip = document.createElement('button');
+      skip.type = 'button';
+      skip.textContent = '跳过';
+      skip.addEventListener('click', function () {
+        removeConflict(item.file.name, item.file.size);
+        showBanner('已跳过同名文件：' + item.file.name, false);
+      });
+      li.appendChild(name);
+      li.appendChild(over);
+      li.appendChild(skip);
+      list.appendChild(li);
+    });
   }
 
   async function uploadOne(file, overwrite) {
@@ -672,7 +780,7 @@
     }
     if (resp.status === 409) {
       row.set('warn', '同名文件已存在');
-      row.offerOverwrite(file);
+      addConflict(file);
       return false;
     }
     if (!resp.ok) {
@@ -850,6 +958,100 @@
       li.appendChild(badge);
       box.appendChild(li);
     });
+  }
+
+  /* ---------- 已入库文档 / 删除 ---------- */
+  async function loadDocuments() {
+    var box = $('docList');
+    if (!box) return;
+    var resp;
+    try {
+      resp = await fetch('/dept/documents?limit=200', { headers: uploadHeaders() });
+    } catch (err) {
+      box.textContent = '读取失败：' + err.message;
+      return;
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      authbox.style.display = 'flex';
+      return;
+    }
+    if (!resp.ok) {
+      box.textContent = '读取失败：HTTP ' + resp.status;
+      return;
+    }
+    var data = await resp.json();
+    renderDocuments(data || {});
+  }
+
+  function renderDocuments(data) {
+    var box = $('docList');
+    var docs = data.documents || [];
+    box.textContent = '';
+    if (!docs.length) {
+      var empty = document.createElement('li');
+      empty.className = 'desc';
+      empty.textContent = '还没有入库文档。';
+      box.appendChild(empty);
+      return;
+    }
+    docs.forEach(function (doc) {
+      var li = document.createElement('li');
+      var name = document.createElement('span');
+      name.className = 'dname';
+      name.textContent = doc.doc_name;
+      name.title = doc.rel_path;
+      var meta = document.createElement('span');
+      meta.className = 'dmeta';
+      meta.textContent = doc.chunks + ' 片段 · ' + (doc.uploaded ? '上传' : '内置');
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'daction';
+      del.textContent = '删除';
+      del.addEventListener('click', function () { askDelete(doc, del); });
+      li.appendChild(name);
+      li.appendChild(meta);
+      li.appendChild(del);
+      box.appendChild(li);
+    });
+  }
+
+  async function askDelete(doc, btn) {
+    if (!window.confirm('从知识库删除《' + doc.doc_name + '》？\n删除后它不会再被检索到。')) return;
+    var withFile = window.confirm(
+      '是否同时删除 data/raw 里的源文件？\n\n确定 = 连源文件一起删\n取消 = 只删索引，文件留在磁盘上'
+    );
+    btn.disabled = true;
+    btn.textContent = '删除中…';
+    try {
+      var url = '/dept/documents/' + encodeURIComponent(doc.doc_id) + '?with_file=' + (withFile ? 'true' : 'false');
+      var resp = await fetch(url, { method: 'DELETE', headers: uploadHeaders() });
+      var payload = {};
+      try { payload = await resp.json(); } catch (err) { payload = {}; }
+      if (resp.status === 401 || resp.status === 403) {
+        authbox.style.display = 'flex';
+        btn.disabled = false;
+        btn.textContent = '删除';
+        return;
+      }
+      if (!resp.ok) {
+        showBanner('删除失败：' + (payload && payload.detail ? String(payload.detail) : ('HTTP ' + resp.status)), true);
+        btn.disabled = false;
+        btn.textContent = '删除';
+        return;
+      }
+      showBanner(
+        '已删除《' + doc.doc_name + '》：清理 ' + (payload.chunks_deleted || 0) + ' 个片段，' +
+        (payload.file_removed ? '源文件已删除' : '源文件保留') + '。',
+        false
+      );
+      loadDocuments();
+      loadUploads();
+      load();
+    } catch (err) {
+      showBanner('删除失败：' + err.message, true);
+      btn.disabled = false;
+      btn.textContent = '删除';
+    }
   }
 
   /* ---------- 数据 ---------- */
@@ -1033,6 +1235,7 @@
         await load();
         showSyncResult(result);
         loadUploads();
+        loadDocuments();
       } else {
         showBanner('没等到同步结束，请稍后在运维台查看索引状态。', true);
       }
@@ -1044,6 +1247,8 @@
 
   load();
   loadUploads();
+  loadDocuments();
+  $('docRefreshBtn').addEventListener('click', function () { loadDocuments(); });
   setInterval(load, 60000);
 })();
 </script>

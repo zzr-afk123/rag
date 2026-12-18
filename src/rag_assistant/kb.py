@@ -39,7 +39,7 @@ from typing import Any, Sequence
 
 from .config import Settings, get_settings
 from .embeddings import Embedder, get_embedder
-from .exceptions import RagAssistantError
+from .exceptions import ManifestError, RagAssistantError
 from .ingestion.manifest import (
     FileInfo,
     Manifest,
@@ -237,6 +237,68 @@ class KnowledgeBase:
         return payload
 
     # ---- 状态 ----
+    # ---- 单文档删除 ----
+    def delete_document(self, doc_id: str, *, remove_file: bool = False) -> dict[str, Any]:
+        """把一篇文档从索引里删掉（向量 + BM25 + 清单），可选连源文件一起删。
+
+        删索引和删文件分开：老师多数场景只是"这篇不该被检索到"，原文件还留在
+        ``data/raw`` 里方便复核；勾选删除时才把源文件一并清掉。
+
+        Args:
+            doc_id: 清单中的文档 id（``make_doc_id(rel_path)``）。
+            remove_file: True 时同时删除 ``raw_dir`` 下的源文件。
+
+        Returns:
+            删除结果：doc_id / rel_path / doc_name / chunks_deleted / file_removed。
+
+        Raises:
+            ManifestError: 清单里没有这个 doc_id。
+            IndexBusyError: 另一个同步任务正在跑。
+        """
+        with self._task_lock.hold(timeout=0.0):
+            manifest = load_manifest(self.settings.manifest_path)
+            entry = manifest.docs.get(doc_id)
+            if entry is None:
+                raise ManifestError(f"索引清单里没有这个文档：{doc_id}")
+
+            with self.lock.write():
+                deleted = self.vector_store.delete_by_doc([doc_id])
+                self.bm25.remove_docs([doc_id])
+                manifest.docs.pop(doc_id, None)
+                save_manifest(self.settings.manifest_path, manifest)
+                self.bm25.save()
+
+            file_removed = False
+            if remove_file:
+                target = (self.settings.raw_dir / entry.rel_path).resolve()
+                root = self.settings.raw_dir.resolve()
+                if target == root or root not in target.parents:
+                    logger.warning("拒绝删除 raw_dir 之外的文件：%s", target)
+                elif target.is_file():
+                    try:
+                        target.unlink()
+                        file_removed = True
+                    except OSError as exc:  # noqa: BLE001 - 文件被占用不该让索引回滚
+                        logger.warning("删除源文件失败：%s（%s）", target, exc)
+
+            logger.info(
+                "已删除文档 %s（%s），chunks=%d，源文件%s",
+                entry.doc_name,
+                entry.rel_path,
+                deleted,
+                "已删除" if file_removed else "保留",
+            )
+            # 索引变了：通知缓存清空（ChatService 注册的回调）
+            self._notify_sync_done(SyncReport(removed=1, chunks_deleted=deleted))
+            return {
+                "doc_id": doc_id,
+                "doc_name": entry.doc_name,
+                "rel_path": entry.rel_path,
+                "chunks_deleted": deleted,
+                "file_removed": file_removed,
+                "documents": manifest.doc_count,
+            }
+
     def status(self) -> dict[str, Any]:
         """返回索引概况，供 ``GET /kb/status`` 使用。"""
         manifest = load_manifest(self.settings.manifest_path)
