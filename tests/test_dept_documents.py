@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,21 @@ def _upload(client: TestClient, name: str, body: bytes) -> dict:
     return response.json()
 
 
+def _wait_job(client: TestClient, job_id: str, timeout: float = 60.0) -> dict:
+    """上传只负责落盘 + 触发后台同步，必须等任务结束再断言索引状态。"""
+    deadline = time.time() + timeout
+    last: dict = {}
+    while time.time() < deadline:
+        response = client.get(f"/dept/sync/{job_id}")
+        assert response.status_code == 200, response.text
+        last = response.json()
+        status = (last.get("job") or {}).get("status")
+        if status not in {"pending", "running"}:
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"同步任务 {job_id} 超时未结束：{last}")
+
+
 def test_documents_lists_manifest_entries(built) -> None:
     client, kb = built
     response = client.get("/dept/documents")
@@ -74,7 +90,7 @@ def test_delete_document_removes_it_from_index(built) -> None:
     upload = _upload(client, "临时停用文件.txt", "本文件用于验证删除：临时条款编号 T-001。".encode())
     job_id = (upload.get("sync") or {}).get("job_id")
     if job_id:
-        client.get(f"/dept/sync/{job_id}")
+        _wait_job(client, job_id)
 
     docs = client.get("/dept/documents").json()["documents"]
     target = next(row for row in docs if row["doc_name"] == "临时停用文件.txt")
@@ -104,7 +120,7 @@ def test_delete_document_can_remove_source_file(built) -> None:
     upload = _upload(client, "可删文件.txt", "可删文件正文：编号 T-002。".encode())
     job_id = (upload.get("sync") or {}).get("job_id")
     if job_id:
-        client.get(f"/dept/sync/{job_id}")
+        _wait_job(client, job_id)
 
     docs = client.get("/dept/documents").json()["documents"]
     target = next(row for row in docs if row["doc_name"] == "可删文件.txt")

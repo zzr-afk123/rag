@@ -288,8 +288,6 @@ class KnowledgeBase:
                 deleted,
                 "已删除" if file_removed else "保留",
             )
-            # 索引变了：通知缓存清空（ChatService 注册的回调）
-            self._notify_sync_done(SyncReport(removed=1, chunks_deleted=deleted))
             return {
                 "doc_id": doc_id,
                 "doc_name": entry.doc_name,
