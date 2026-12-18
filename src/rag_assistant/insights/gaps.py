@@ -31,7 +31,7 @@ _NUMBER_HINT = ("多久", "多少", "几天", "几小时", "几个", "几年", "
 #: 寒暄/测试类提问拒答了也不算"知识缺口"，列进去只会稀释清单
 _SMALL_TALK = {"hi", "hello", "hey", "你好", "您好", "在吗", "在不在", "测试", "test", "1"}
 #: --recheck 重判为这几种时，说明「按现在的索引其实答得上」，不该再让部门补文件
-_RECHECK_ANSWERABLE = frozenset({"claim_unsupported", "ok", "answered"})
+_RECHECK_ANSWERABLE = frozenset({"ok", "answered"})
 
 
 def _hint(question: str, count: int) -> str:

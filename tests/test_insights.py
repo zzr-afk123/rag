@@ -206,6 +206,45 @@ def test_question_flag_follows_latest_attempt(tmp_path: Path) -> None:
     assert refused_names == ["复学要交什么材料"], "已经能答的问题不算缺口"
 
 
+def test_question_flag_respects_recheck(tmp_path: Path) -> None:
+    """最近一次仍拒答，但 --recheck 用当前索引重判为答得上 → 也算已能作答。"""
+    now = datetime(2026, 11, 11, 10, 0, 0)
+    path = tmp_path / "qa.jsonl"
+    write_records(
+        path,
+        [
+            {
+                "ts": "2026-11-10T09:00:00",
+                "question": "图书馆几点开门？",
+                "refused": True,
+                "refusal_reason": "below_threshold",
+                "recheck_reason": "ok",
+                "departments": ["lib"],
+            },
+            {
+                "ts": "2026-11-10T09:05:00",
+                "question": "图书馆几点开门？",
+                "refused": True,
+                "refusal_reason": "citation_invalid",
+                "departments": ["lib"],
+            },
+        ],
+    )
+    records = load_records(tmp_path, days=30, now=now)
+    summary = summarize(records, directory=DepartmentDirectory.load(REPO_DEPARTMENTS), days=30, now=now)
+
+    top = {item["question"]: item for item in summary["top_questions"]}
+    assert top["图书馆几点开门？"]["refused"] is False, "重判为答得上，不该再标未答上"
+    assert top["图书馆几点开门？"]["refused_count"] == 2, "历史次数仍保留"
+
+    lib = next((row for row in summary["departments"] if row["id"] == "lib"), None)
+    if lib is not None:
+        dept_top = {item["question"]: item for item in lib["top_questions"]}
+        assert dept_top["图书馆几点开门？"]["refused"] is False
+
+    assert summary["refused_questions"] == []
+
+
 def test_refused_questions_keeps_only_still_failing(tmp_path: Path) -> None:
     now = datetime(2026, 11, 11, 10, 0, 0)
     path = tmp_path / "qa.jsonl"

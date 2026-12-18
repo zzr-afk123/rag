@@ -35,7 +35,7 @@ _CJK = re.compile(r"[\u4e00-\u9fff]")
 #: 这些原因不是"知识库缺文件"：跑题是设计内拒答，llm_error 是模型/网络故障
 _NOT_A_GAP_REASONS = frozenset({"off_topic", "llm_error"})
 #: --recheck 重判为这些原因时，说明「按现在的索引其实答得上」，不再算缺口
-_RECHECK_ANSWERABLE = frozenset({"claim_unsupported", "ok", "answered"})
+_RECHECK_ANSWERABLE = frozenset({"ok", "answered"})
 _DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})$")
 
 
@@ -232,7 +232,9 @@ def summarize(
                 "count": count,
                 # 只要窗口内拒答过就标「曾未答上」，现在能答了也还在标，
                 # 所以看板标注必须用「最近一次」的结果，历史次数另给 refused_count
-                "refused": bool(bucket["last_refused"].get(key, False)),
+                # 再叠一层：--recheck 用当前索引重判为「答得上」的，直接算已能作答
+                "refused": bool(bucket["last_refused"].get(key, False))
+                and key not in question_recheck_ok,
                 "refused_count": question_refused.get(key, 0),
                 "last_ts": question_last_ts.get(key, ""),
             }
@@ -264,7 +266,9 @@ def summarize(
         {
             "question": question_sample.get(key, key),
             "count": count,
-            "refused": bool(question_last_refused.get(key, False)),
+            # 最近一次拒答才算「未答上」；--recheck 重判为答得上的直接算已能作答
+            "refused": bool(question_last_refused.get(key, False))
+            and key not in question_recheck_ok,
             "refused_count": question_refused.get(key, 0),
             "last_ts": question_last_ts.get(key, ""),
             "departments": sorted(question_depts.get(key, set())),
