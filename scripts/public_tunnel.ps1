@@ -12,7 +12,8 @@
     -LlamaPort 1234        本地模型端口
     -ModelPath ""          指定 .gguf；留空自动在 LM Studio 模型目录里找
     -SkipModel             不启动本地模型（此时回落到 settings.yaml 的默认 provider）
-    -BindLan               本地服务额外绑定 0.0.0.0，让同 Wi-Fi 的手机也能直接访问
+    -BindLan               本地服务绑定 ::（同时收 IPv4 与 IPv6），让同网段的手机直接访问
+    -LanOnly               只做局域网/校园网直连，不建公网隧道（评委手机同网时最快）
     -StartupTimeoutSeconds 180   等待服务就绪的上限（秒）
     -NoBrowser             不自动打开浏览器
 #>
@@ -23,6 +24,7 @@ param(
     [string]$ModelPath = "",
     [switch]$SkipModel,
     [switch]$BindLan,
+    [switch]$LanOnly,
     [int]$StartupTimeoutSeconds = 180,
     [switch]$NoHeartbeat,
     [switch]$NoNamed,
@@ -210,7 +212,8 @@ if (-not $NoNamed -and (Test-Path $NamedConf)) {
 }
 
 # ---------- 已经在跑就直接告诉他 ----------
-if ((Test-Path $PidFile) -and (Test-Path $UrlFile)) {
+# -LanOnly 不建隧道，跟上面那条通道无关，直接往下走。
+if (-not $LanOnly -and (Test-Path $PidFile) -and (Test-Path $UrlFile)) {
     try {
         $prev = Get-Content $PidFile -Raw | ConvertFrom-Json
         if (Get-Process -Id $prev.tunnel_pid -ErrorAction SilentlyContinue) {
@@ -228,7 +231,7 @@ if ((Test-Path $PidFile) -and (Test-Path $UrlFile)) {
         }
     } catch { }
 }
-Remove-Item $PidFile, $UrlFile -ErrorAction SilentlyContinue
+if (-not $LanOnly) { Remove-Item $PidFile, $UrlFile -ErrorAction SilentlyContinue }
 
 $server = $null
 $tunnel = $null
@@ -269,8 +272,11 @@ try {
         $model = Start-Process -FilePath $llama.Exe -ArgumentList @(
             "-m", "`"$gguf`"",
             "--host", "127.0.0.1", "--port", "$LlamaPort",
-            "-c", "4096", "--parallel", "1",
-            "-fa", "on", "-ngl", "99", "--jinja", "--threads", "8"
+                # --parallel 2：两个人同时问不用排队。llama.cpp 把 -c 的总量平均分给
+                # 每个 slot，所以这里保持 4096（每路 2048，够一次问答用），不要为了
+                # 并发把 -c 也放大——8GB 显存放不下更大的 KV。
+                "-c", "4096", "--parallel", "2",
+                "-fa", "on", "-ngl", "99", "--jinja", "--threads", "8"
         ) -WorkingDirectory $llama.Dir -NoNewWindow `
           -RedirectStandardOutput $LlamaOut -RedirectStandardError $LlamaErr -PassThru
 
@@ -303,8 +309,10 @@ try {
         Write-Step "启动本地服务..." "Starting RAG service..."
         Write-Note "首次加载 bge-m3 模型需要 1-2 分钟" "First bge-m3 load takes 1-2 min"
         # 只绑 127.0.0.1：外网流量全走 cloudflared，本机不必再对整个局域网开 8000。
-        # 需要手机同 Wi-Fi 一起用就加 -BindLan。
-        $bind = if ($BindLan) { "0.0.0.0" } else { "127.0.0.1" }
+        # 需要手机同 Wi-Fi 一起用就加 -BindLan（绑 :: 同时收 IPv4/IPv6，校园网 IPv6 直连最稳）。
+        $bind = if ($BindLan -or $LanOnly) { "::" } else { "127.0.0.1" }
+        # 让 /health 的 lan_urls 反映真实绑定：绑回环就别报告"局域网可访问"。
+        $env:RAG_SERVER__HOST = $bind
         # 隧道跑在本机，所以 cloudflared 是唯一的"代理"：只信任 127.0.0.1 传来的
         # X-Forwarded-For（真实访客 IP）与 X-Forwarded-Proto（https）。
         # 公网入口默认收紧限流，避免拿到链接的人刷 LLM 额度。
@@ -329,6 +337,29 @@ try {
         }
     }
     Write-Step "本地服务就绪：http://127.0.0.1:$Port/" "Service ready: http://127.0.0.1:$Port/"
+
+    # ---------- 1.2 只走局域网/校园网：不建隧道，直接把地址打出来 ----------
+    if ($LanOnly) {
+        $lanUrls = @()
+        try {
+            $health = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 5
+            $lanUrls = @($health.lan_urls)
+        } catch {
+            $lanUrls = @("http://127.0.0.1:$Port/")
+        }
+        $lanFile = Join-Path $LogDir "lan-urls.txt"
+        ($lanUrls -join "`r`n") | Set-Content -Path $lanFile -Encoding UTF8
+        Write-Host ""
+        Write-Host "  手机/评委设备与本机同一个网络时，直接打开下面任意一条：" -ForegroundColor Green
+        foreach ($u in $lanUrls) { Write-Host "    $u" -ForegroundColor Cyan }
+        Write-Host "  （IPv6 那条通常最快：不过 NAT、不过公网隧道；不支持 IPv6 就用 IPv4 那条）"
+        Write-Host "  地址也写进了 logs\lan-urls.txt"
+        Write-Host ""
+        if (-not $NoBrowser -and $lanUrls.Count -gt 0) { Start-Process $lanUrls[0] }
+        Write-Host "  按回车结束（会一并关掉本地服务）..." -ForegroundColor DarkGray
+        $null = Read-Host
+        return
+    }
 
     # ---------- 1.5 心跳屏（ESP32-C3 的小屏，走蓝牙） ----------
     if (-not $NoHeartbeat) {
@@ -390,8 +421,11 @@ else:
         Write-Step "启动固定域名隧道（$NamedHost）..." "Starting the named tunnel for $NamedHost..."
         Remove-Item $TunnelOut, $TunnelErr -ErrorAction SilentlyContinue
         # 注意：named tunnel 不能带 --no-autoupdate（该版本 tunnel run 会静默退出，日志 0 字节）
+        # --protocol http2：默认会协商成 quic，跨境时抖动明显（一次问答能从 5s 抖到 30s）；
+        # http2 走 TCP，慢一点但稳。想换回 quic 就设 RAG_TUNNEL_PROTOCOL=quic。
+        if (-not $env:RAG_TUNNEL_PROTOCOL) { $env:RAG_TUNNEL_PROTOCOL = "http2" }
         $tunnel = Start-Process -FilePath $cloudflared `
-            -ArgumentList @("tunnel", "run", "--url", "http://127.0.0.1:$Port", $NamedTunnel) `
+            -ArgumentList @("tunnel", "run", "--protocol", $env:RAG_TUNNEL_PROTOCOL, "--url", "http://127.0.0.1:$Port", $NamedTunnel) `
             -WorkingDirectory $ProjectRoot -NoNewWindow `
             -RedirectStandardOutput $TunnelOut -RedirectStandardError $TunnelErr -PassThru
         $deadline = (Get-Date).AddSeconds(45)
@@ -437,7 +471,7 @@ else:
         $url = $null
         Remove-Item $TunnelOut, $TunnelErr -ErrorAction SilentlyContinue
         $tunnel = Start-Process -FilePath $cloudflared `
-            -ArgumentList @("tunnel", "--url", "http://127.0.0.1:$Port", "--no-autoupdate", "--protocol", "http2") `
+            -ArgumentList @("tunnel", "--url", "http://127.0.0.1:$Port", "--no-autoupdate", "--protocol", $(if ($env:RAG_TUNNEL_PROTOCOL) { $env:RAG_TUNNEL_PROTOCOL } else { "http2" })) `
             -WorkingDirectory $ProjectRoot -NoNewWindow `
             -RedirectStandardOutput $TunnelOut -RedirectStandardError $TunnelErr -PassThru
 
@@ -637,6 +671,6 @@ finally {
     if ($server -and $server.Id) { Stop-Tree $server.Id }
     if ($model -and $model.Id) { Stop-Tree $model.Id }
     if ($heartbeat -and $heartbeat.Id) { Stop-Tree $heartbeat.Id }
-    Remove-Item $PidFile, $UrlFile -ErrorAction SilentlyContinue
+    if (-not $LanOnly) { Remove-Item $PidFile, $UrlFile -ErrorAction SilentlyContinue }
     Write-Step "已退出" "Bye"
 }

@@ -242,7 +242,7 @@ $vendor  = "$env:USERPROFILE\.lmstudio\extensions\backends\vendor\win-llama-cuda
 $env:PATH = "$vendor;$backend;$env:PATH"      # 少了这行会以 0xC0000135 静默退出
 & "$backend\llama-server.exe" `
     -m "$env:USERPROFILE\.lmstudio\models\unsloth\Qwen3-4B-Instruct-2507-GGUF\Qwen3-4B-Instruct-2507-Q4_K_M.gguf" `
-    --host 127.0.0.1 --port 1234 -c 4096 --parallel 1 -fa on -ngl 99 --jinja --threads 8
+    --host 127.0.0.1 --port 1234 -c 4096 --parallel 2 -fa on -ngl 99 --jinja --threads 8
 
 # 2) 起 RAG 服务，用环境变量指向本地模型（不动 settings.yaml）
 $env:RAG_LLM__PROVIDER = "lmstudio"
@@ -652,6 +652,33 @@ start.bat --lan --port 8080 # 换端口
 
 **安全边界**：接口无鉴权，局域网内任何人都能提问并触发同步。不要做公网端口映射；
 需要外网访问请走带鉴权的反向代理/隧道（Nginx + Basic Auth、Cloudflare Tunnel、Tailscale）。
+
+#### 6.5.1 校园网直连：IPv6、双栈与 `-LanOnly`
+
+校园网（尤其 CERNET2）通常直接给设备分配公网 IPv6（`2408:` / `2001:da8:` 开头），
+设备之间可以**直接互访、不过 NAT、不经过公网隧道**——多人同时访问时这是最稳的一条路。
+
+```bat
+一键公网.bat -LanOnly      :: 只起本地服务，不建隧道；打印可点地址并写 logs\lan-urls.txt
+一键公网.bat -BindLan      :: 起隧道，同时把本地服务绑到 ::（局域网/校园网也能直连）
+```
+
+- 绑定地址用 `::`，Windows 上是**双栈**：IPv4 与 IPv6 同时可连（实测 8011 端口
+  `http://127.0.0.1:8011/` 与 `http://[::1]:8011/` 都返回 200）；
+- `/health` 的 `lan_urls` 会同时给出 IPv4 与 IPv6，IPv6 一律带方括号
+  （`http://[2408:8220:...]:8000/`），否则冒号会被当成端口分隔；
+- `-LanOnly` 不会碰已有隧道进程，也不删 `logs\tunnel.pid.json`，和「一键公网」可以并行放着；
+- 手机/评委设备与本机同一网段时，优先给 **IPv6** 那条：没有任何 TLS 握手、
+  没有 cloudflared 中继，实测 3 人同时提问本机直连 2.9–4.0 s。
+
+**为什么不用公网隧道撑多人**：app 侧已经给重复问题加了答案缓存、给生成加了并发槽位，但隧道这一段
+在家庭网络/校园网里最先撑不住。2026-12-19 在本机实测：并发 6 条 **新建 TLS 连接**
+到任意站点（Bing 与自建域名一样）握手都要 30 s 量级，而 `curl` 单条只要 0.3 s——
+说明瓶颈在出口对「并发新连接」的限速，不在服务端。展示时走局域网直连可以完全绕开。
+
+隧道协议默认 `http2`（TCP，慢一点但稳）；想试 Cloudflare 推荐的 QUIC：
+`set RAG_TUNNEL_PROTOCOL=quic` 后再双击启动器。2026-12-19 同机对比，两者在并发下都会
+被出口限速，QUIC 还多出 502，故默认保持 `http2`。
 
 ---
 
