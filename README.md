@@ -38,7 +38,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe scripts\manage_users.py init --weak-demo-passwords
 $env:RAG_FORCE_MOCK="1"
-.\.venv\Scripts\python.exe -m pytest        # 预期：596 passed（约 1–3 分钟）
+.\.venv\Scripts\python.exe -m pytest        # 预期：602 passed（约 2 分钟）
 ```
 
 > 不要再加 `-q`：`pyproject.toml` 的 `addopts` 里已经有一个 `-q`，两个会变成 `-qq` 把汇总行吞掉。
@@ -171,7 +171,7 @@ rag-assistant/
 │     ├─ console.html        # 运维台（索引状态、同步、手机地址）
 │     ├─ logo.svg            # 自绘品牌标识（示意，可替换为授权校徽）
 │     └─ manifest.webmanifest # 手机"添加到主屏"用
-└─ tests/                    # 596 个用例，全部离线可跑
+└─ tests/                    # 602 个用例，全部离线可跑
 ```
 
 ---
@@ -1416,7 +1416,7 @@ uvicorn rag_assistant.api.main:app --host 0.0.0.0 --port 8000
 ```powershell
 pip install -r requirements-dev.txt
 python scripts\manage_users.py init --weak-demo-passwords   # 干净检出后先建账号库，见下
-python -m pytest            # 48 个用例文件 · 596 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
+python -m pytest            # 48 个用例文件 · 602 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
 ```
 
 两条与"能不能跑起来"直接相关的约定：
