@@ -193,6 +193,13 @@
     border-top: 1px dashed var(--line);
     font-size: 12.2px; line-height: 1.6; color: #8a97ab;
   }
+  .answer-body .disclaimer.broken { color: #b07b2c; }
+  .answer-body .retry {
+    margin-left: 8px; padding: 2px 10px; font-size: 12px; line-height: 1.5;
+    border: 1px solid #d8c39a; border-radius: 999px; background: #fffaf0;
+    color: #8a5a12; cursor: pointer;
+  }
+  .answer-body .retry:hover { background: #fff3dc; }
   .answer-body .caret::after { content: "▌"; color: var(--brand); animation: blink 1s steps(2) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
 
@@ -931,8 +938,17 @@
       // 服务端异常（例如模型掉线）：给出可读提示，不留一个永远闪的光标
       view.finalized = true;
       view.body.classList.remove('caret');
-      view.body.textContent = (event.message || '回答过程中出现异常，请重试。');
-      view.root.classList.add('refused');
+      var message = event.message || '回答过程中出现异常，请重试。';
+      if (view.body.textContent.trim()) {
+        // 已经吐出一部分：保留它，只把异常贴在后面，别把半句答案抹掉
+        var note = document.createElement('div');
+        note.className = 'disclaimer broken';
+        note.textContent = message;
+        view.body.appendChild(note);
+      } else {
+        view.body.textContent = message;
+        view.root.classList.add('refused');
+      }
     } else if (event.type === 'done' || event.type === 'retract') {
       if (event.type === 'retract') {
         // retract 的语义就是"把已经显示的内容换成拒答"，无论服务端有没有带 refused
@@ -992,22 +1008,42 @@
           handleFrame(frame, view);
         }
       }
-      // 服务端正常会发 done/retract；这里没收到说明连接被中断（代理超时、进程重启）
-      if (!view.finalized) {
-        view.finalized = true;
-        view.body.classList.remove('caret');
-        if (!view.body.textContent.trim()) view.body.textContent = '连接中断，请重试。';
-        view.root.classList.add('refused');
-      }
+      // 服务端正常会发 done/retract；这里没收到说明连接被中断（代理超时、进程重启、手机切网）
+      if (!view.finalized) brokenView(view, question, '连接中断');
     } catch (err) {
-      view.body.classList.remove('caret');
-      view.body.textContent = '请求失败：' + err.message + '（请稍后重试）';
-      view.root.classList.add('refused');
+      brokenView(view, question, err && err.message ? err.message : '网络错误');
     } finally {
       state.busy = false;
       refreshSend();
       qEl.focus();
     }
+  }
+
+  /* 流断了：保留已经吐出来的半句，不清空、不标拒答，给一个重试入口 */
+  function brokenView(view, question, reason) {
+    view.finalized = true;
+    view.body.classList.remove('caret');
+    var partial = view.body.textContent.trim();
+    if (!partial) {
+      view.body.textContent = '';
+    }
+    var note = document.createElement('div');
+    note.className = 'disclaimer broken';
+    note.textContent = partial
+      ? '连接中断（' + reason + '），以上是已生成的部分内容。'
+      : '连接中断（' + reason + '），没有收到回答。';
+    var retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'retry';
+    retry.textContent = '重新回答';
+    retry.addEventListener('click', function () {
+      note.remove();
+      view.body.textContent = '';
+      ask(question);
+    });
+    note.appendChild(retry);
+    view.body.appendChild(note);
+    setNotice('网络不稳定，回答中断了；可以点「重新回答」再试一次。');
   }
 
   function submit() {
