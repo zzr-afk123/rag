@@ -28,6 +28,7 @@ param(
     [int]$StartupTimeoutSeconds = 180,
     [switch]$NoHeartbeat,
     [switch]$NoNamed,
+    [switch]$AllowServeo,
     [switch]$NoBrowser
 )
 
@@ -306,6 +307,21 @@ try {
         $reusedServer = $true
         Write-Step "本地服务已在 127.0.0.1:$Port 运行，直接复用（关闭本窗口只会关掉隧道）" "RAG service already running on 127.0.0.1:$Port - reusing (closing this window stops only the tunnel)"
     } else {
+        # 端口上已经有进程在监听、但 /health 不通：多半是上一个启动器留下的旧 uvicorn。
+        # Windows 允许两个进程监听同一端口，请求会随机落到旧进程 —— 表现为"答案有时变了、
+        # 有时特别卡"。宁可直接报错，也不要让两个实例同时对外服务。
+        $stale = @()
+        try {
+            $stale = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop |
+                Select-Object -ExpandProperty OwningProcess -Unique)
+        } catch { $stale = @() }
+        if ($stale.Count -gt 0) {
+            $names = ($stale | ForEach-Object {
+                $proc = Get-Process -Id $_ -ErrorAction SilentlyContinue
+                if ($proc) { "$($proc.ProcessName)#$($_)" } else { "#$_" }
+            }) -join ", "
+            throw "端口 $Port 已被占用（$names），但它没有响应 /health —— 很可能是上一个启动器没退干净。`n请先 taskkill /PID <pid> /T /F 结束它，再重新双击启动器。"
+        }
         Write-Step "启动本地服务..." "Starting RAG service..."
         Write-Note "首次加载 bge-m3 模型需要 1-2 分钟" "First bge-m3 load takes 1-2 min"
         # 只绑 127.0.0.1：外网流量全走 cloudflared，本机不必再对整个局域网开 8000。
@@ -322,10 +338,12 @@ try {
             # 都能连必须自己建双栈 socket，所以这里走 scripts\serve.py。
             $serverArgs = @((Join-Path $ProjectRoot "scripts\serve.py"),
                 "--host", "::", "--port", "$Port",
+                "--timeout-keep-alive", "120",
                 "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1")
         } else {
             $serverArgs = @("-m", "uvicorn", "rag_assistant.api.main:app",
                 "--host", $bind, "--port", "$Port", "--workers", "1",
+                "--timeout-keep-alive", "120",
                 "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1")
         }
         $server = Start-Process -FilePath $VenvPython -ArgumentList $serverArgs `
@@ -432,11 +450,20 @@ else:
         # --protocol http2：默认会协商成 quic，跨境时抖动明显（一次问答能从 5s 抖到 30s）；
         # http2 走 TCP，慢一点但稳。想换回 quic 就设 RAG_TUNNEL_PROTOCOL=quic。
         if (-not $env:RAG_TUNNEL_PROTOCOL) { $env:RAG_TUNNEL_PROTOCOL = "http2" }
+        # RAG_TUNNEL_EDGE=4 让 cloudflared 只连 Cloudflare 的 IPv4 边缘节点：
+        # 家宽/校园网的 IPv6 到边缘经常拥塞，走 IPv4 往往更稳（默认 auto）。
+        # 用官方支持的环境变量 TUNNEL_EDGE_IP_VERSION 传，而不是命令行参数：
+        # 该参数在不同版本里时而认得、时而被当成未知参数直接退出（2026.10.7 实测过一次连不上）。
+        # 实测（2026-12-19 家宽，联通）：走 IPv6 边缘 6 次并行握手 0.6-8.6s 抖动很大；
+        # 强制 IPv4 边缘后 5/6 次稳定在 0.74s。默认用 4，想改回自动就设 RAG_TUNNEL_EDGE=auto。
+        if (-not $env:RAG_TUNNEL_EDGE) { $env:RAG_TUNNEL_EDGE = "4" }
+        $env:TUNNEL_EDGE_IP_VERSION = $env:RAG_TUNNEL_EDGE
         $tunnel = Start-Process -FilePath $cloudflared `
             -ArgumentList @("tunnel", "run", "--protocol", $env:RAG_TUNNEL_PROTOCOL, "--url", "http://127.0.0.1:$Port", $NamedTunnel) `
             -WorkingDirectory $ProjectRoot -NoNewWindow `
             -RedirectStandardOutput $TunnelOut -RedirectStandardError $TunnelErr -PassThru
-        $deadline = (Get-Date).AddSeconds(45)
+        # 跨境时建立 4 条边缘连接可能要 60-90 秒，45 秒太短会误判成失败
+        $deadline = (Get-Date).AddSeconds(90)
         $connected = $false
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 500
@@ -529,9 +556,13 @@ else:
     }
 
     # ---------- 2b. Cloudflare 不可用时的兜底：Serveo（借本机 ssh，免费匿名隧道）----------
+    # 默认**不再自动**回落到 Serveo：它的域名每次都不一样，一旦悄悄换了，之前发出去的地址
+    # 就全失效了（2026-12-19 就是这样把演示地址换掉的）。确实想要兜底就加 -AllowServeo。
     if ($tunnelKind -ne "named") { $tunnelKind = "cloudflare" }
     $sshTunnel = $null
-    if (-not $url) {
+    if (-not $url -and -not $AllowServeo) {
+        Write-Note "Cloudflare 没连上，且默认不再自动切到 Serveo（地址会变）" "Cloudflare failed; not falling back to Serveo (the URL would change)"
+    } elseif (-not $url) {
         $sshExe = @(
             "C:\Program Files\Git\usr\bin\ssh.exe",
             "C:\Windows\System32\OpenSSH\ssh.exe"
@@ -591,7 +622,11 @@ else:
 
     if (-not $url) {
         $hint = ""
-        if ($lastError -match "429|Tunnelstore") {
+        if ($NamedTunnel) {
+            $hint = "`n固定域名隧道 $NamedHost 没连上——地址没变，只是 cloudflared 到 Cloudflare 边缘的连接没建立起来（跨境线路抖动）。" +
+                    "`n  ① 直接再双击一次本启动器（多数情况第二次就通）；② 想强制走 IPv4 边缘：先 set RAG_TUNNEL_EDGE=4 再启动；" +
+                    "`n  ③ 现场急用可以先跑「一键公网 -LanOnly」做校园网直连。`n  （默认不会自动切到 Serveo；确实想要就加 -AllowServeo）"
+        } elseif ($lastError -match "429|Tunnelstore") {
             $hint = "`nCloudflare 对免费临时隧道限流了（429 Tunnelstore request failed）——限流按「出口公网 IP」算，校园网/Wi-Fi 的出口常被很多人共用，过几分钟再点往往还是 429；把电脑切到手机热点（换一个出口 IP）再双击本启动器通常立刻就能建起 Cloudflare 隧道，有自己域名则可改用 named tunnel 彻底避开限流。" +
                     "`n  ① 过几分钟再点一次；② 换手机热点再试；③ 实在急就先在局域网演示（http://<本机IP>:$Port/）。"
         } elseif ($probeError -match "dns") {

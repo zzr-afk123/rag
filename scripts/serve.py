@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--proxy-headers", action="store_true")
     parser.add_argument("--forwarded-allow-ips", default="")
+    parser.add_argument("--timeout-keep-alive", type=int, default=120)
     parser.add_argument("--log-level", default="info")
     args, unknown = parser.parse_known_args(argv)
 
@@ -63,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         log_level=args.log_level,
         proxy_headers=args.proxy_headers,
         forwarded_allow_ips=args.forwarded_allow_ips or None,
+        timeout_keep_alive=args.timeout_keep_alive,
         workers=args.workers,
     )
     server = uvicorn.Server(config)
