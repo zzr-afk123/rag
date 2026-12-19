@@ -317,10 +317,18 @@ try {
         # X-Forwarded-For（真实访客 IP）与 X-Forwarded-Proto（https）。
         # 公网入口默认收紧限流，避免拿到链接的人刷 LLM 额度。
         if (-not $env:RAG_SERVER__RATE_LIMIT_PER_MIN) { $env:RAG_SERVER__RATE_LIMIT_PER_MIN = "30" }
-        $server = Start-Process -FilePath $VenvPython `
-            -ArgumentList @("-m", "uvicorn", "rag_assistant.api.main:app",
+        if ($BindLan -or $LanOnly) {
+            # Windows 上 uvicorn --host :: 是纯 IPv6（IPV6_V6ONLY 默认 1），想让 IPv4/IPv6
+            # 都能连必须自己建双栈 socket，所以这里走 scripts\serve.py。
+            $serverArgs = @((Join-Path $ProjectRoot "scripts\serve.py"),
+                "--host", "::", "--port", "$Port",
+                "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1")
+        } else {
+            $serverArgs = @("-m", "uvicorn", "rag_assistant.api.main:app",
                 "--host", $bind, "--port", "$Port", "--workers", "1",
-                "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1") `
+                "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1")
+        }
+        $server = Start-Process -FilePath $VenvPython -ArgumentList $serverArgs `
             -WorkingDirectory $ProjectRoot -NoNewWindow `
             -RedirectStandardOutput $ServerOut -RedirectStandardError $ServerErr -PassThru
 
