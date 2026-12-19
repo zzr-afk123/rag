@@ -27,7 +27,7 @@ from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
@@ -48,6 +48,7 @@ from .routes import dept as dept_router
 from .routes import health as health_router
 from .routes import kb as kb_router
 from .security import AccessControlMiddleware, RateLimiter
+from .compress import GzipOnceMiddleware
 from ..sync.scheduler import SyncScheduler
 from ..sync.watcher import RawDirWatcher
 
@@ -207,6 +208,10 @@ def create_app(
         lifespan=lifespan,
     )
     cors_origins = list(cfg.server.cors_origins or ["*"])
+    # 注意顺序：先 add 的在最内层。gzip 必须贴着路由（最内层），因为上面几个
+    # BaseHTTPMiddleware 会把响应改成分块流（more_body=True），外层的 gzip 就只能放行。
+    # 走 Cloudflare 隧道时跨境 RTT 很大，页面 HTML 46 KB → ~10 KB 很值。
+    app.add_middleware(GzipOnceMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
@@ -233,7 +238,6 @@ def create_app(
         enabled=auth_enabled,
         cookie_name=cfg.auth.cookie_name,
     )
-
     app.include_router(auth_router.router)
     app.include_router(health_router.router)
     app.include_router(chat_router.router)
@@ -246,30 +250,52 @@ def create_app(
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
+    def _serve_page(page_name: str, *, cache_control: str = "no-cache"):
+        """整页读进内存再返回：这样 GzipOnceMiddleware 才能压（FileResponse 是分块的）。
+
+        ETag 用 mtime+size 算，浏览器下次带 If-None-Match 就直接 304，既省流量也不会
+        把旧页面缓存成"改完看不见"。
+        """
+        page = WEB_DIR / page_name
+        if not page.exists():  # pragma: no cover
+            return JSONResponse({"detail": f"前端页面缺失（{page_name}）"}, status_code=404)
+        stat = page.stat()
+        etag = 'W/"%x-%x"' % (stat.st_mtime_ns, stat.st_size)
+        return page, etag, cache_control
+
     @app.get("/", include_in_schema=False, response_model=None)
-    def index():
+    def index(request: Request):
         """面向公众的问答页（手机优先）。"""
-        page = WEB_DIR / "index.html"
-        if not page.exists():  # pragma: no cover - 前端被删时给可读提示
-            return JSONResponse({"detail": "前端页面缺失（src/rag_assistant/web/index.html）"}, status_code=404)
-        # no-cache：改完前端刷新就能看到，不会被浏览器缓存成旧页面
-        return FileResponse(page, headers={"Cache-Control": "no-store, must-revalidate"})
+        page, etag, cache_control = _serve_page("index.html")
+        if not isinstance(page, Path):
+            return page
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
+        # 页面里带 sessionStorage 的提示，缓存住也不会显示旧内容
+        return Response(page.read_bytes(), media_type="text/html; charset=utf-8",
+                        headers={"ETag": etag, "Cache-Control": cache_control})
 
     @app.get("/dept", include_in_schema=False, response_model=None)
-    def dept_console():
+    def dept_console(request: Request):
         """部门看板：近 N 天各被问了什么、周报预览与投递。"""
-        page = WEB_DIR / "dept.html"
-        if not page.exists():  # pragma: no cover
-            return JSONResponse({"detail": "部门看板页面缺失（dept.html）"}, status_code=404)
-        return FileResponse(page, headers={"Cache-Control": "no-cache"})
+        page, etag, cache_control = _serve_page("dept.html")
+        if not isinstance(page, Path):
+            return page
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
+        return Response(page.read_bytes(), media_type="text/html; charset=utf-8",
+                        headers={"ETag": etag, "Cache-Control": cache_control})
 
     @app.get("/console", include_in_schema=False, response_model=None)
-    def console():
+    def console(request: Request):
         """运维控制台：索引状态、同步按钮、模式徽标。"""
-        page = WEB_DIR / "console.html"
-        if not page.exists():  # pragma: no cover
-            return JSONResponse({"detail": "控制台页面缺失（console.html）"}, status_code=404)
-        return FileResponse(page, headers={"Cache-Control": "no-cache"})
+        page, etag, cache_control = _serve_page("console.html")
+        if not isinstance(page, Path):
+            return page
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
+        return Response(page.read_bytes(), media_type="text/html; charset=utf-8",
+                        headers={"ETag": etag, "Cache-Control": cache_control})
 
     # ---- 异常映射 ----
     @app.exception_handler(IndexBusyError)
