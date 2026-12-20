@@ -529,6 +529,7 @@ else:
     $probeError = ""
     $tunnel = $null
     $frpProc = $null
+    $namedProc = $null
 
     # ---------- 2F. SakuraFrp（-Frp：港澳/海外节点免备案，延迟通常只有 Cloudflare 的 1/3）----------
     # 需要三样东西：frpc.exe（放 tools\ 或 -FrpExe 指定）、访问密钥、隧道 ID。
@@ -775,6 +776,23 @@ else:
     }
     }  # end if (-not $url)：Cloudflare 整段结束
 
+    # ---------- 2N. -Frp 成功时，顺带把固定域名通道也拉起来 ----------
+    # 理由：Sakura 的地址是 host:port，用户记不住；ragzzdx.bond 那条 named tunnel 虽然慢
+    # 一两秒，但地址不变、有 HTTPS，适合当"正式入口"。两条同时跑，互不影响。
+    if ($Frp -and $url -and $NamedTunnel -and $NamedHost) {
+        if ($cloudflared) {
+            Write-Note "顺带拉起固定域名通道 $NamedHost（慢一点，但地址不变）" "Also starting the fixed-domain channel $NamedHost"
+            if (-not $env:RAG_TUNNEL_PROTOCOL) { $env:RAG_TUNNEL_PROTOCOL = "http2" }
+            if (-not $env:RAG_TUNNEL_EDGE) { $env:RAG_TUNNEL_EDGE = "4" }
+            $env:TUNNEL_EDGE_IP_VERSION = $env:RAG_TUNNEL_EDGE
+            Remove-Item $TunnelOut, $TunnelErr -ErrorAction SilentlyContinue
+            $namedProc = Start-Process -FilePath $cloudflared `
+                -ArgumentList @("tunnel", "run", "--protocol", $env:RAG_TUNNEL_PROTOCOL, "--url", "http://127.0.0.1:$Port", $NamedTunnel) `
+                -WorkingDirectory $ProjectRoot -NoNewWindow `
+                -RedirectStandardOutput $TunnelOut -RedirectStandardError $TunnelErr -PassThru
+        }
+    }
+
     if (-not $url) {
         $hint = ""
         if ($NamedTunnel) {
@@ -798,7 +816,8 @@ else:
         tunnel_pid  = if ($tunnel) { $tunnel.Id } elseif ($frpProc) { $frpProc.Id } elseif ($sshTunnel) { $sshTunnel.Id } else { 0 }
         tunnel_kind = $tunnelKind
         model_pid   = if ($model) { $model.Id } else { 0 }
-        heartbeat_pid = if ($heartbeat) { $heartbeat.Id } else { 0 }
+    heartbeat_pid = if ($heartbeat) { $heartbeat.Id } else { 0 }
+    named_pid     = if ($namedProc) { $namedProc.Id } else { 0 }
         url         = $url
         started_at  = (Get-Date).ToString("s")
     } | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
@@ -816,6 +835,9 @@ else:
         Write-Host "  通道     固定域名 named tunnel（$NamedTunnel）——地址不会变" -ForegroundColor Green
     } elseif ($tunnelKind -eq "frp") {
         Write-Host "  通道     SakuraFrp 隧道 $frpIds（港澳/海外节点，免备案）" -ForegroundColor Green
+    }
+    if ($namedProc) {
+        Write-Host "  固定域名 https://$NamedHost （同时开着，慢 1-2 秒但地址不变）" -ForegroundColor Green
     }
     Write-Host "  入口     $url（访客按钮在登录页，只开放问答）" -ForegroundColor Gray
     $credFile = Join-Path $LogDir "credentials.txt"
@@ -861,6 +883,10 @@ else:
             Write-Note "心跳屏进程退出了（问答不受影响）；想恢复就重新开一个窗口" "Heartbeat monitor exited (service unaffected)"
             $heartbeat = $null
         }
+        if ($namedProc -and $namedProc.HasExited) {
+            Write-Note "固定域名通道退出了（$NamedHost 暂时打不开，Sakura 地址仍可用）" "Fixed-domain channel exited ($NamedHost unavailable, Sakura URL still works)"
+            $namedProc = $null
+        }
         Start-Sleep -Milliseconds 800
     }
 }
@@ -873,6 +899,7 @@ finally {
     if ($server -and $server.Id) { Stop-Tree $server.Id }
     if ($model -and $model.Id) { Stop-Tree $model.Id }
     if ($heartbeat -and $heartbeat.Id) { Stop-Tree $heartbeat.Id }
+    if ($namedProc -and $namedProc.Id) { Stop-Tree $namedProc.Id }
     if (-not $LanOnly) { Remove-Item $PidFile, $UrlFile -ErrorAction SilentlyContinue }
     Write-Step "已退出" "Bye"
 }
