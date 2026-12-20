@@ -159,7 +159,8 @@ function Get-FrpUrl([string[]]$Files) {
     $skip = @("www.natfrp.com", "api.natfrp.com", "nya.globalslb.net", "doc.natfrp.com", "natfrp.com/user")
     foreach ($f in $Files) {
         if (-not (Test-Path $f)) { continue }
-        try { $text = Get-Content $f -Raw -ErrorAction Stop } catch { continue }
+        # frpc 写的是 UTF-8；用默认编码读会把中文读成乱码（地址是 ASCII 不影响，但日志行会进提示里）
+        try { $text = Get-Content $f -Raw -Encoding UTF8 -ErrorAction Stop } catch { continue }
         if (-not $text) { continue }
         $matches2 = [regex]::Matches($text, "https?://[A-Za-z0-9._\-]+(?::\d+)?")
         for ($i = $matches2.Count - 1; $i -ge 0; $i--) {
@@ -168,6 +169,21 @@ function Get-FrpUrl([string[]]$Files) {
             if ($skip -contains $hostPart) { continue }
             return $cand
         }
+        # Sakura 版 frpc 打印的是「>>frp-air.com:42551<<」，没有 http:// 前缀，端口就是对外端口；
+        # 它同时会给一行「或使用节点 IP 连接 >>151.245.106.106:42551<<」，域名优先、IP 只作兜底。
+        $bare = [regex]::Matches($text, ">>(?<hp>[A-Za-z0-9.\-]+:\d+)<<")
+        $ipFallback = $null
+        foreach ($m in $bare) {
+            $hp = $m.Groups["hp"].Value
+            $h = ($hp.Split(":"))[0]
+            if ($skip -contains $h.ToLower()) { continue }
+            if ($h -match '^\d+\.\d+\.\d+\.\d+$') {
+                if (-not $ipFallback) { $ipFallback = "http://$hp" }
+                continue
+            }
+            return "http://$hp"
+        }
+        if ($ipFallback) { return $ipFallback }
     }
     return $null
 }
@@ -481,11 +497,16 @@ try:
 except Exception as exc:
     print('ERR no-httpx ' + type(exc).__name__)
     raise SystemExit(0)
+from urllib.parse import urlsplit
 url = sys.argv[1]
-host = url.split('://', 1)[1].split('/', 1)[0]
+# 注意：host 可能带端口（Sakura 的地址形如 http://frp-air.com:42551），必须拆开，
+# 否则 getaddrinfo('frp-air.com:42551', 443) 直接报 OSError，会白等 50 秒再误判失败。
+parts = urlsplit(url)
+host = parts.hostname
+port = parts.port or (443 if parts.scheme == 'https' else 80)
 for _ in range(10):
     try:
-        socket.getaddrinfo(host, 443)
+        socket.getaddrinfo(host, port)
         break
     except OSError:
         time.sleep(5)

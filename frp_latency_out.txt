@@ -1,0 +1,5 @@
+direct   n=6 p50=      4ms p95=      5ms min=3 max=18
+  raw: 18, 5, 4, 4, 3, 5
+sakura   n=6 p50=     99ms p95=    105ms min=97 max=167
+  raw: 167, 105, 98, 97, 99, 97
+chat via http://frp-air.com:42551: 200 4665ms refused=False :: 休学期限一般以一年为期，累计不得超过两年[1]。  引用来源 - [1] 《学生学籍管理规定.md》第三章 休学、复学与
