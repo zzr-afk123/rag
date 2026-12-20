@@ -29,6 +29,12 @@ param(
     [switch]$NoHeartbeat,
     [switch]$NoNamed,
     [switch]$AllowServeo,
+    # SakuraFrp（港澳/海外节点免备案）：用 -Frp 走它，不走 Cloudflare
+    [switch]$Frp,
+    [string]$FrpToken = "",
+    [string]$FrpTunnels = "",
+    [string]$FrpExe = "",
+    [string]$FrpUrl = "",
     [switch]$NoBrowser
 )
 
@@ -49,6 +55,8 @@ $LlamaOut     = Join-Path $LogDir "llama-server.log"
 $LlamaErr     = Join-Path $LogDir "llama-server.err.log"
 $HeartbeatOut = Join-Path $LogDir "heartbeat.out.log"
 $HeartbeatErr = Join-Path $LogDir "heartbeat.err.log"
+$FrpOut       = Join-Path $LogDir "frpc.out.log"
+$FrpErr       = Join-Path $LogDir "frpc.err.log"
 $UrlFile      = Join-Path $LogDir "tunnel-url.txt"
 $PidFile      = Join-Path $LogDir "tunnel.pid.json"
 $VenvPython   = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
@@ -104,6 +112,63 @@ function Find-Cloudflared {
     }
     $cmd = Get-Command cloudflared -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Find-Frpc([string]$Explicit) {
+    # frpc 不在 PATH 里也能用：优先 tools\（仓库自带），其次 scripts\，最后才看 PATH
+    $candidates = @()
+    if ($Explicit) { $candidates += $Explicit }
+    $candidates += @(
+        (Join-Path $ProjectRoot "tools\frpc.exe"),
+        (Join-Path $ProjectRoot "tools\frpc_windows_amd64.exe"),
+        (Join-Path $ProjectRoot "scripts\frpc.exe"),
+        (Join-Path $ProjectRoot "scripts\frpc_windows_amd64.exe")
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) { return (Resolve-Path $c).Path }
+    }
+    $cmd = Get-Command frpc -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Read-FrpConfig {
+    # config\frp.yaml 只认三行：token / tunnels / url（都是可选的，命令行参数优先）
+    $cfg = @{ token = ""; tunnels = ""; url = "" }
+    $path = Join-Path $ProjectRoot "config\frp.yaml"
+    if (-not (Test-Path $path)) { return $cfg }
+    foreach ($line in (Get-Content $path -Encoding UTF8)) {
+        if ($line -match "^\s*#" -or $line -notmatch ":") { continue }
+        $parts = $line -split ":", 2
+        $key = $parts[0].Trim()
+        $val = $parts[1].Trim().Trim('"').Trim("'")
+        switch ($key) {
+            "token"   { $cfg.token = $val }
+            "tunnels" { $cfg.tunnels = $val }
+            "tunnel"  { $cfg.tunnels = $val }
+            "url"     { $cfg.url = $val }
+        }
+    }
+    return $cfg
+}
+
+function Get-FrpUrl([string[]]$Files) {
+    # frpc 启动成功后会打印「连接方式 / 访问地址」，把其中的 http(s) 地址抓出来；
+    # 顺手排掉 Sakura 自己的控制面域名（www.natfrp.com / api.natfrp.com / nya.globalslb.net）。
+    $skip = @("www.natfrp.com", "api.natfrp.com", "nya.globalslb.net", "doc.natfrp.com", "natfrp.com/user")
+    foreach ($f in $Files) {
+        if (-not (Test-Path $f)) { continue }
+        try { $text = Get-Content $f -Raw -ErrorAction Stop } catch { continue }
+        if (-not $text) { continue }
+        $matches2 = [regex]::Matches($text, "https?://[A-Za-z0-9._\-]+(?::\d+)?")
+        for ($i = $matches2.Count - 1; $i -ge 0; $i--) {
+            $cand = $matches2[$i].Value.TrimEnd("/")
+            $hostPart = ($cand -split "://")[1].Split(":")[0].ToLower()
+            if ($skip -contains $hostPart) { continue }
+            return $cand
+        }
+    }
     return $null
 }
 
@@ -405,7 +470,7 @@ try {
     }
 
     # ---------- 2. 公网隧道（带 DNS 验证，没生效就换一条重试）----------
-    Write-Step "创建 Cloudflare 临时隧道..." "Creating Cloudflare quick tunnel..."
+    if (-not $Frp) { Write-Step "创建 Cloudflare 临时隧道..." "Creating Cloudflare quick tunnel..." }
     $urlPattern = 'https://(?<host>[A-Za-z0-9-]+)\.trycloudflare\.com'
     # cloudflared 出错时会打印 api.trycloudflare.com 这类控制面域名，别把它当隧道地址
     $notTunnel = @("api", "www", "developers", "dash")
@@ -438,11 +503,79 @@ for _ in range(6):
 else:
     print('ERR ' + last)
 "@
-    # ---------- 2a. 有固定域名就先走 named tunnel ----------
     $url = $null
     $lastError = ""
     $probeError = ""
     $tunnel = $null
+    $frpProc = $null
+
+    # ---------- 2F. SakuraFrp（-Frp：港澳/海外节点免备案，延迟通常只有 Cloudflare 的 1/3）----------
+    # 需要三样东西：frpc.exe（放 tools\ 或 -FrpExe 指定）、访问密钥、隧道 ID。
+    # 密钥优先取 -FrpToken，其次环境变量 NATFRP_TOKEN，最后 config\frp.yaml 的 token；
+    # 密钥只进命令行参数，不写日志、不打印。
+    if ($Frp) {
+        $frpcExe = Find-Frpc $FrpExe
+        $frpCfg = Read-FrpConfig
+        $frpTokenVal = if ($FrpToken) { $FrpToken } elseif ($env:NATFRP_TOKEN) { $env:NATFRP_TOKEN } else { $frpCfg.token }
+        $frpIds = if ($FrpTunnels) { $FrpTunnels } elseif ($env:NATFRP_TARGET) { $env:NATFRP_TARGET } else { $frpCfg.tunnels }
+        $frpExpected = if ($FrpUrl) { $FrpUrl } elseif ($frpCfg.url) { $frpCfg.url } else { "" }
+        if (-not $frpcExe) {
+            Write-Note "没找到 frpc.exe：放到 tools\frpc.exe，或加 -FrpExe <路径>；这次改走 Cloudflare" "frpc.exe not found (put it in tools\frpc.exe or pass -FrpExe); using Cloudflare"
+        } elseif (-not $frpTokenVal -or -not $frpIds) {
+            Write-Note "缺 Sakura 访问密钥或隧道 ID：填 config\frp.yaml 的 token / tunnels；这次改走 Cloudflare" "Missing Sakura token or tunnel id (config\frp.yaml); using Cloudflare"
+        } else {
+            Write-Step "启动 SakuraFrp 隧道（隧道 $frpIds）..." "Starting the SakuraFrp tunnel ($frpIds)..."
+            Remove-Item $FrpOut, $FrpErr -ErrorAction SilentlyContinue
+            $frpProc = Start-Process -FilePath $frpcExe `
+                -ArgumentList @("-f", ("{0}:{1}" -f $frpTokenVal, $frpIds)) `
+                -WorkingDirectory $ProjectRoot -NoNewWindow `
+                -RedirectStandardOutput $FrpOut -RedirectStandardError $FrpErr -PassThru
+            $deadline = (Get-Date).AddSeconds(60)
+            $frpUrlFound = $null
+            while ((Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+                $frpUrlFound = Get-FrpUrl @($FrpOut, $FrpErr)
+                if ($frpUrlFound) { break }
+                if ($frpProc.HasExited) { break }
+            }
+            if (-not $frpUrlFound -and $frpExpected) { $frpUrlFound = $frpExpected.TrimEnd("/") }
+            if (-not $frpUrlFound) {
+                $frpTail = ""
+                try {
+                    # frpc 把提示写在 stdout（如"访问密钥长度错误"），错误写在 stderr，两处都要看
+                    # frpc 输出是 UTF-8；用系统默认编码（中文版是 GBK）读会变成"璁块棶…"这种乱码
+                    $utf8 = New-Object System.Text.UTF8Encoding($false)
+                    $frpTailLines = @()
+                    foreach ($tailFile in @($FrpOut, $FrpErr)) {
+                        if (Test-Path $tailFile) {
+                            $frpTailLines += @([System.IO.File]::ReadAllLines($tailFile, $utf8) | Select-Object -Last 3)
+                        }
+                    }
+                    $frpTail = (@($frpTailLines) | Where-Object { $_ }) -join " | "
+                } catch { }
+                Write-Note "SakuraFrp 隧道没起来（$frpTail），改走 Cloudflare" "SakuraFrp tunnel failed ($frpTail); using Cloudflare"
+                if ($frpProc -and -not $frpProc.HasExited) { Stop-Tree $frpProc.Id }
+                $frpProc = $null
+            } else {
+                Write-Step "验证 SakuraFrp 地址 $frpUrlFound ..." "Verifying $frpUrlFound ..."
+                $frpProbe = $null
+                try { $frpProbe = (& $VenvPython -c $probeCode $frpUrlFound 2>&1 | Select-Object -Last 1) } catch { }
+                if ("$frpProbe".Trim() -eq "200") {
+                    $url = $frpUrlFound.Trim()
+                    $tunnelKind = "frp"
+                    Write-Step "SakuraFrp 地址可用：$url" "SakuraFrp URL is healthy: $url"
+                } else {
+                    Write-Note "SakuraFrp 地址没通（$("$frpProbe".Trim())），改走 Cloudflare" "SakuraFrp URL failed ($("$frpProbe".Trim())); using Cloudflare"
+                    if ($frpProc -and -not $frpProc.HasExited) { Stop-Tree $frpProc.Id }
+                    $frpProc = $null
+                }
+            }
+        }
+    }
+
+    # 下面整段是 Cloudflare（named → quick → 可选 Serveo）：-Frp 成功时 $url 已有值，整段跳过。
+    if (-not $url) {
+    # ---------- 2a. 有固定域名就先走 named tunnel ----------
     if ($NamedTunnel) {
         Write-Step "启动固定域名隧道（$NamedHost）..." "Starting the named tunnel for $NamedHost..."
         Remove-Item $TunnelOut, $TunnelErr -ErrorAction SilentlyContinue
@@ -619,6 +752,7 @@ else:
             Write-Note "本机没有 ssh，Serveo 兜底也用不了" "No ssh found; Serveo fallback unavailable"
         }
     }
+    }  # end if (-not $url)：Cloudflare 整段结束
 
     if (-not $url) {
         $hint = ""
@@ -640,7 +774,7 @@ else:
     Set-Content -Path $UrlFile -Value $url -Encoding UTF8
     [ordered]@{
         server_pid  = if ($server) { $server.Id } else { 0 }
-        tunnel_pid  = if ($tunnel) { $tunnel.Id } elseif ($sshTunnel) { $sshTunnel.Id } else { 0 }
+        tunnel_pid  = if ($tunnel) { $tunnel.Id } elseif ($frpProc) { $frpProc.Id } elseif ($sshTunnel) { $sshTunnel.Id } else { 0 }
         tunnel_kind = $tunnelKind
         model_pid   = if ($model) { $model.Id } else { 0 }
         heartbeat_pid = if ($heartbeat) { $heartbeat.Id } else { 0 }
@@ -659,6 +793,8 @@ else:
         Write-Host "  通道     Serveo 兜底（Cloudflare 临时隧道暂时不可用）" -ForegroundColor Yellow
     } elseif ($tunnelKind -eq "named") {
         Write-Host "  通道     固定域名 named tunnel（$NamedTunnel）——地址不会变" -ForegroundColor Green
+    } elseif ($tunnelKind -eq "frp") {
+        Write-Host "  通道     SakuraFrp 隧道 $frpIds（港澳/海外节点，免备案）" -ForegroundColor Green
     }
     Write-Host "  入口     $url（访客按钮在登录页，只开放问答）" -ForegroundColor Gray
     $credFile = Join-Path $LogDir "credentials.txt"
@@ -695,6 +831,7 @@ else:
 
     # ---------- 5. 守着，直到窗口被关 / Ctrl+C / 任一进程退出 ----------
     while ($true) {
+        if ($frpProc -and $frpProc.HasExited) { Write-Note "SakuraFrp 隧道进程已退出，演示结束" "The SakuraFrp tunnel process exited - demo finished"; break }
         if ($tunnel -and $tunnel.HasExited) { Write-Note "隧道进程已退出，演示结束" "The tunnel process exited - demo finished"; break }
         if ($sshTunnel -and $sshTunnel.HasExited) { Write-Note "Serveo 隧道进程已退出，演示结束" "The Serveo tunnel process exited - demo finished"; break }
         if ($server -and $server.HasExited) { Write-Note "本地服务已退出，演示结束" "The local service exited - demo finished"; break }
@@ -709,6 +846,7 @@ else:
 finally {
     Write-Host ""
     Write-Step "正在清理..." "Stopping everything..."
+    if ($frpProc -and $frpProc.Id) { Stop-Tree $frpProc.Id }
     if ($tunnel -and $tunnel.Id) { Stop-Tree $tunnel.Id }
     if ($sshTunnel -and $sshTunnel.Id) { Stop-Tree $sshTunnel.Id }
     if ($server -and $server.Id) { Stop-Tree $server.Id }

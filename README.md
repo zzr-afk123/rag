@@ -1378,6 +1378,34 @@ docker compose up -d
 | 临时公网隧道 | `cloudflared tunnel --url http://127.0.0.1:8000 --proxy-headers --forwarded-allow-ips "127.0.0.1"` | 给外地的同事临时用，几分钟；代理信任参数见 §6.6 |
 | 自有域名 | `deploy/nginx.conf` 或 `deploy/Caddyfile` + HTTPS | 长期使用，公网任何人可访问 |
 
+### 11.1 低延迟隧道：SakuraFrp（可选，`-Frp`）
+
+Cloudflare 免费隧道从大陆访问要走境外边缘，实测每个请求多 1.5–3 秒；给 100 人现场演示时
+这段延迟会直接叠在排队上。`-Frp` 让启动器优先走 [SakuraFrp](https://www.natfrp.com/)
+的**港澳节点**（免 ICP 备案，只需实名），不通再自动回落 Cloudflare：
+
+```powershell
+双击 一键公网-Sakura.bat            # 等价于 public_tunnel.ps1 -Frp
+```
+
+三件前置条件（都不进仓库）：
+
+| 需要什么 | 放哪里 |
+|---|---|
+| frpc 客户端 | `tools\frpc.exe`（从面板「软件下载」拿；启动器也会找 `tools\frpc_windows_amd64.exe`） |
+| 访问密钥 | `config\frp.yaml` 的 `token:`，或环境变量 `NATFRP_TOKEN`，或 `-FrpToken` |
+| 隧道 ID | `config\frp.yaml` 的 `tunnels:`（多条用半角逗号），或 `NATFRP_TARGET`，或 `-FrpTunnels` |
+
+要点：
+
+- 隧道类型与本地协议要匹配：**HTTP 隧道**必须绑一个自有域名（可把 `ragzzdx.bond` 的子域
+  CNAME 过去）；**TCP 隧道**拿到 `host:port` 就能用，最省事；**HTTPS 隧道**要求本地服务
+  自己带可信证书（我们是明文 uvicorn），所以别选。
+- 内地节点走 HTTP(S) 必须已备案，TCP 不得映射 HTTP；演示期用港澳节点即可。
+- 密钥只进命令行参数，不写日志、不打印；`config/frp.yaml` 与 `tools/` 都在 `.gitignore` 里。
+- 起来之后 `logs\tunnel.pid.json` 的 `tunnel_kind` 是 `frp`，地址照样写进
+  `logs\tunnel-url.txt`；`-Frp` 失败只会退化成 Cloudflare，不会让演示开不起来。
+
 **手机访问**：`start-server.bat` 会绑定 `0.0.0.0`、打印局域网地址（含 `/dept`）与二维码，
 并提示放行防火墙：
 

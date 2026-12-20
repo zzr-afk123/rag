@@ -32,3 +32,9 @@ data/external/
 
 # 运行时上传的文件（老师拖进来的），不入库
 data/raw/uploads/
+
+# SakuraFrp 的访问密钥与隧道配置，只在本地
+config/frp.yaml
+
+# 外部隧道客户端（frpc.exe 等），不入库
+tools/
