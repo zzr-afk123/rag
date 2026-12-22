@@ -1,0 +1,51 @@
+# 手机告警配置（示例）
+#
+# 复制成 config/notify.yaml 再改。这个文件不会进仓库（.gitignore 里有），
+# 因为 topic / key 相当于密码：谁拿到谁就能给你手机推消息。
+#
+# 改完自检（不依赖服务在跑）：
+#   .venv\Scripts\python.exe -m rag_assistant.insights.notify --test
+#
+# 通道可以叠加：同时配 ntfy + wecom，两条都会发，任意一条成功就算推送成功。
+
+notify:
+  enabled: true
+
+  #: 同一类告警最短间隔（秒）：状态反复抖动时不会刷屏
+  cooldown_seconds: 300
+
+  #: 故障一直没好，隔多久再提醒一次（秒）
+  repeat_seconds: 1800
+
+  #: 恢复时发一条"已恢复"，免得一直担心
+  notify_recovery: true
+
+  #: 单次 HTTP 超时（秒）
+  timeout_seconds: 8
+
+  channels:
+    # ---- 方案 A：ntfy（不需要注册，手机装 App 订阅 topic 即可）----
+    # 手机端：装 ntfy（Android 应用商店 / iOS App Store），
+    #        点 + 添加订阅，输入下面这个 topic，通知权限给足，
+    #        在 App 的"设置 → 默认优先级"里选 Urgent（会响铃+震动）。
+    - kind: ntfy
+      topic: ragzzdx-请改成一个随机串
+      server: https://ntfy.sh
+
+    # ---- 方案 B：企业微信群机器人 ----
+    # 群设置 → 群机器人 → 添加 → 复制 webhook 地址整条贴进来
+    # - kind: wecom
+    #   webhook: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx
+
+    # ---- 方案 C：钉钉群机器人 ----
+    # - kind: dingtalk
+    #   webhook: https://oapi.dingtalk.com/robot/send?access_token=xxxx
+
+    # ---- 方案 D：iOS Bark ----
+    # - kind: bark
+    #   key: 你的BarkKey
+    #   server: https://api.day.app
+
+    # ---- 方案 E：PushDeer ----
+    # - kind: pushdeer
+    #   key: 你的pushkey

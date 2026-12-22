@@ -38,3 +38,6 @@ config/frp.yaml
 
 # 外部隧道客户端（frpc.exe 等），不入库
 tools/
+
+# 手机告警的 topic / webhook key，只在本地
+config/notify.yaml

@@ -14,11 +14,23 @@ from __future__ import annotations
 from .analytics import dept_slice, load_records, normalize_question, summarize, weekly_markdown
 from .gaps import collect_gaps, gaps_markdown
 from .mailer import Delivery, build_email, deliver_weekly
+from .notify import (
+    Channel,
+    Notifier,
+    NotifyConfig,
+    NotifyDelivery,
+    notify_config_path,
+    send_test,
+)
 from .scheduler import WeeklyReportScheduler
 from .xlsx import weekly_workbook
 
 __all__ = [
     "Delivery",
+    "Channel",
+    "Notifier",
+    "NotifyConfig",
+    "NotifyDelivery",
     "WeeklyReportScheduler",
     "build_email",
     "collect_gaps",
@@ -26,7 +38,9 @@ __all__ = [
     "dept_slice",
     "gaps_markdown",
     "load_records",
+    "notify_config_path",
     "normalize_question",
+    "send_test",
     "summarize",
     "weekly_markdown",
     "weekly_workbook",

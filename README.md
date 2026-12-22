@@ -171,7 +171,7 @@ rag-assistant/
 │     ├─ console.html        # 运维台（索引状态、同步、手机地址）
 │     ├─ logo.svg            # 自绘品牌标识（示意，可替换为授权校徽）
 │     └─ manifest.webmanifest # 手机"添加到主屏"用
-└─ tests/                    # 602 个用例，全部离线可跑
+└─ tests/                    # 626 个用例，全部离线可跑
 ```
 
 ---
@@ -809,6 +809,52 @@ cloudflared/Nginx 带 `X-Forwarded-Proto: https` 转发进来的）时，Cookie 
 每个进程各算各的（本项目按单 worker 设计，页面会标 `single_process`）；
 服务重启会清零，历史趋势仍然从 `qa.jsonl` 里补。读取侧有 8 秒缓存，
 避免页面刷新把日志文件反复读一遍。
+
+### 6.8 出问题给手机推送告警（阶段 J）
+
+心跳监视器（`scripts/heartbeat_server.py`）负责发现"服务挂了、变慢了、模型掉回
+mock 了"，发现之后除了画到 OLED 上，还可以**推一条到手机**，让手机响铃/震动。
+
+配置放 `config/notify.yaml`（**不进仓库**，里面是 topic / key，等于密码）：
+
+```yaml
+notify:
+  enabled: true
+  cooldown_seconds: 300     # 同类告警最短间隔，抖动不刷屏
+  repeat_seconds: 1800      # 一直没好，半小时再提醒一次
+  notify_recovery: true     # 恢复时发一条"已恢复"
+  channels:
+    - kind: ntfy            # 手机装 ntfy App 订阅这个 topic，不需要注册
+      topic: ragzzdx-xxxxxxxx
+      server: https://ntfy.sh
+```
+
+| 通道 | 需要的字段 | 适合 |
+|---|---|---|
+| `ntfy` | `topic`（可选 `server`） | 安卓/iOS 通用，不想注册任何账号 |
+| `bark` | `key` | iOS，`sound=alarm` + `level=timeSensitive` |
+| `wecom` | `webhook` | 企业微信群机器人，值班群一起看到 |
+| `dingtalk` | `webhook` | 钉钉群机器人 |
+| `pushdeer` | `key` | 自建/公共 PushDeer |
+
+触发规则（`insights/notify.py` 的 `AlertState`）：
+
+| 事件 | 推送 | 等级 |
+|---|---|---|
+| 状态变成 `WARN`（慢/mock/首次失败） | 一次，冷却 5 分钟内不重复 | high |
+| 状态变成 `DOWN`（连续探活失败） | 立即，且每 30 分钟重发一次 | urgent（突破免打扰） |
+| 从异常回到 `OK` | 一条"已恢复" | default |
+
+自检（不依赖服务在跑，也不依赖心跳开着）：
+
+```powershell
+.venv\Scripts\python.exe scripts\notify_test.py           # 发一条测试告警
+.venv\Scripts\python.exe scripts\notify_test.py --list    # 只看当前配了哪些通道
+```
+
+工程约束：任何通道失败都**不抛异常**（只记日志、计数），网络超时 8 秒；
+告警在心跳的独立线程里发（`asyncio.to_thread`），不会拖慢 5 秒一次的状态刷新；
+缺配置文件时静默降级为"只写日志与控制台"。通道实现用 `urllib`，没有新增运行期依赖。
 
 ---
 
@@ -1457,7 +1503,7 @@ uvicorn rag_assistant.api.main:app --host 0.0.0.0 --port 8000
 ```powershell
 pip install -r requirements-dev.txt
 python scripts\manage_users.py init --weak-demo-passwords   # 干净检出后先建账号库，见下
-python -m pytest            # 48 个用例文件 · 602 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
+python -m pytest            # 51 个用例文件 · 626 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
 ```
 
 两条与"能不能跑起来"直接相关的约定：
@@ -1496,6 +1542,7 @@ python -m pytest            # 48 个用例文件 · 602 passed · 本机 CI 模�
 | **test_external_bench** / **test_fetch_t2ranking**（并入上行文件） | 公开集判卷口径：标注解析（表头/坏行）、**先过滤后抽样**、语料池必须保正例、nDCG 四级增益与 rel=0 剔除、指标分母（踩过 Hit@1=900% 的坑）、向量缓存文件名随池子指纹变、目录列举挑文件不许命中两个 |
 | **test_gate_probe** | 放宽线扫描的可信度：记录阶段确实取回了分数/词面覆盖/候选条数（假 service，不加载模型）；**重放判定必须与检索层的 `has_evidence` 逐题一致**，不一致报告就自己声明扫描数字不可用；精排是 mock 或判定来源不是 rerank 时，任何放宽线都不许改变结论；空索引返回码 2 |
 | **test_chunk_tables** / **test_textfix** / **test_gaps** | 表格按行分组切分（`table_max_rows`，避免行级提问被同表其他行稀释）；回答去噪（表格拍平、剥离模型自列的引用清单）；知识库缺口清单与"引用回查原文" |
+| **test_notify** | 手机告警：五个通道的请求体（ntfy JSON、Bark 响铃参数、企微/钉钉文本、PushDeer）、配置缺失或损坏时静默降级、节流状态机（首次告警/冷却不刷屏/持续异常重发/恢复通知）、单通道失败不抛异常且其它通道照发 |
 
 ---
 

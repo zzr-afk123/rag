@@ -43,6 +43,20 @@ MAX_LINE = 120
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOG_PATH = REPO_ROOT / "logs" / "heartbeat" / "heartbeat.jsonl"
 
+# 手机告警：复用 insights.notify（和正式代码同一套通道实现，少一份拷贝）
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+try:  # pragma: no cover - 缺依赖时退化成"只写日志"
+    from rag_assistant.insights.notify import (  # type: ignore[import-not-found]
+        Notifier,
+        NotifyConfig,
+        notify_config_path,
+    )
+except Exception:  # noqa: BLE001
+    Notifier = None  # type: ignore[assignment]
+    NotifyConfig = None  # type: ignore[assignment]
+    notify_config_path = None  # type: ignore[assignment]
+
 
 def _now() -> str:
     return datetime.now().strftime("%H:%M:%S")
@@ -464,6 +478,21 @@ async def run(args: argparse.Namespace) -> int:
 
     started = time.time()
     last_probe = 0.0
+    notifier: Any = None
+    if not args.no_notify and Notifier is not None and NotifyConfig is not None:
+        notify_cfg = NotifyConfig.load(notify_config_path(REPO_ROOT, args.notify_config))
+        if notify_cfg.usable:
+            notifier = Notifier(notify_cfg)
+            print(
+                f"[{_now()}] 手机告警已启用："
+                + "、".join(channel.label for channel in notify_cfg.channels)
+                + f"（冷却 {notify_cfg.cooldown_seconds:.0f}s / 重发 {notify_cfg.repeat_seconds:.0f}s）"
+            )
+        else:
+            print(f"[{_now()}] 未配置手机告警（{args.notify_config}），只写日志与控制台")
+    elif args.no_notify:
+        print(f"[{_now()}] 手机告警已关闭（--no-notify）")
+
     try:
         while True:
             sample = await probe.health()
@@ -504,6 +533,18 @@ async def run(args: argparse.Namespace) -> int:
                 # 出问题的那一条不要等到攒满才写：按下去就是证据
                 if state != "OK":
                     sample_log.flush()
+
+            if notifier is not None:
+                try:
+                    deliveries = await asyncio.to_thread(
+                        notifier.handle_state, state, message, url=args.url
+                    )
+                except Exception as exc:  # noqa: BLE001 - 告警失败绝不能带走监视器
+                    print(f"[{_now()}] 手机告警异常：{type(exc).__name__}: {exc}", file=sys.stderr)
+                    deliveries = []
+                if deliveries:
+                    ok = sum(1 for item in deliveries if item.ok)
+                    print(f"[{_now()}] 手机告警已推送 {ok}/{len(deliveries)} 个通道（{state}）")
 
             if args.once:
                 break
@@ -551,6 +592,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log-keep", type=int, default=5, help="保留几份历史日志")
     parser.add_argument("--log-flush", type=float, default=30.0, help="每多少秒落一次盘")
     parser.add_argument("--log-records", type=int, default=50, help="攒够多少条就提前落盘")
+    parser.add_argument(
+        "--notify-config",
+        default="config/notify.yaml",
+        help="手机告警配置（相对仓库根；没有这个文件就只写日志）",
+    )
+    parser.add_argument("--no-notify", action="store_true", help="不推手机告警")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     return asyncio.run(run(args))
