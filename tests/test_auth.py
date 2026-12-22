@@ -156,6 +156,21 @@ def test_chat_returns_401_json_when_anonymous(auth_client: TestClient) -> None:
     assert "未登录" in response.json()["detail"]
 
 
+def test_domain_verification_txt_is_public(auth_client: TestClient) -> None:
+    """微信/搜索引擎来抓根目录 txt 时不能跳登录页，否则验证永远不过。"""
+    response = auth_client.get("/c63c4542dde1307fed49f76da1797529.txt", follow_redirects=False)
+
+    assert response.status_code == 200
+    assert response.text.strip() == "d32503111ee7808346abe69fad374ea58b622a46"
+
+
+def test_other_root_files_still_require_login(auth_client: TestClient) -> None:
+    """放行面只到根目录的单段 txt，别把整个站点搞成公开的。"""
+    response = auth_client.get("/secret.yaml", follow_redirects=False)
+
+    assert response.status_code == 302
+
+
 def test_login_success_and_me(auth_client: TestClient) -> None:
     response = login(auth_client, "20230001", "s1")
     assert response.status_code == 200

@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 import threading
 import time
@@ -54,6 +55,9 @@ _SEED_PASSWORDS: tuple[str, ...] = ("student123", "dept123", "admin123", "123456
 OPEN_PREFIXES = ("/login", "/static/", "/health", "/brand")
 #: 这几个接口用于建立/结束会话，未登录也能访问
 OPEN_EXACT = {"/auth/login", "/auth/guest", "/auth/logout"}
+#: 域名归属验证文件（微信/搜索引擎要求放在站点根目录的 txt）必须匿名可取，
+#: 否则验证方拿到的是 302 跳登录页，验证永远不过。
+_OPEN_FILE = re.compile(r"^/[A-Za-z0-9._-]+\.txt$")
 #: 只有部门/管理员能看的路径（页面与接口）
 DEPT_PREFIXES = ("/dept", "/console")
 # 同步接口会写索引，只有部门能触发；/kb/status 只是只读计数，登录后都能看
@@ -356,7 +360,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         path = request.url.path
-        if path in OPEN_EXACT or path.startswith(OPEN_PREFIXES):
+        if path in OPEN_EXACT or path.startswith(OPEN_PREFIXES) or _OPEN_FILE.match(path):
             return await call_next(request)
 
         user = self._sessions.get(request.cookies.get(self._cookie))

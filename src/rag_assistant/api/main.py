@@ -297,6 +297,22 @@ def create_app(
         return Response(page.read_bytes(), media_type="text/html; charset=utf-8",
                         headers={"ETag": etag, "Cache-Control": cache_control})
 
+    @app.get("/{file_name}", include_in_schema=False, response_model=None)
+    def root_text_file(file_name: str):
+        """根目录下的校验文件（微信/搜索引擎的域名归属验证）。
+
+        平台要求的路径是网站根目录，所以文件放在 src/rag_assistant/web/ 下，
+        这里按单段文件名直接吐出去。只放行 .txt 且文件名是安全字符，
+        避免变成任意文件读取。
+        """
+        if not file_name.endswith(".txt") or not file_name.replace(".", "").replace("-", "").isalnum():
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        path = WEB_DIR / file_name
+        if not path.is_file():
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return Response(path.read_bytes(), media_type="text/plain; charset=utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
     # ---- 异常映射 ----
     @app.exception_handler(IndexBusyError)
     async def _busy(_: Request, exc: IndexBusyError) -> JSONResponse:

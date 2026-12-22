@@ -247,3 +247,20 @@ def test_kb_sync_rebuild(client: TestClient) -> None:
     payload = response.json()
     assert payload["report"]["rebuild"] is True
     assert payload["report"]["added"] >= 4
+
+
+def test_root_text_file_is_served_for_domain_verification(client: TestClient) -> None:
+    """微信/搜索引擎的域名归属验证要在根目录放一个 txt，内容必须逐字一致。"""
+    name = "c63c4542dde1307fed49f76da1797529.txt"
+    response = client.get(f"/{name}")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert response.text.strip() == "d32503111ee7808346abe69fad374ea58b622a46"
+
+
+def test_root_text_file_rejects_other_names(client: TestClient) -> None:
+    """只放行根目录的 .txt，别让它变成任意文件读取的后门。"""
+    assert client.get("/users.yaml").status_code == 404
+    assert client.get("/missing.txt").status_code == 404
+    assert client.get("/../config/settings.yaml").status_code == 404
