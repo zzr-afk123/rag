@@ -20,7 +20,9 @@ from typing import Iterator
 from .config import Settings, get_settings
 from .departments import DepartmentDirectory
 from .generation.answerer import Answerer, AnswerResult
+from .generation.cache import AnswerCache
 from .generation.citation import Citation
+from .generation.queue import QueueGauge, Ticket
 from .generation.rewriter import QueryRewriter
 from .insights.live import LiveTracker
 from .kb import KnowledgeBase
@@ -49,6 +51,8 @@ class ChatReply:
     latency_ms: float = 0.0
     usage_prompt: int = 0
     usage_completion: int = 0
+    #: 这次回答是不是直接复用了缓存（同一个问句、索引没变过）
+    cached: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -64,6 +68,7 @@ class ChatReply:
             "contacts": self.contacts,
             "latency_ms": round(self.latency_ms, 1),
             "usage": {"prompt_tokens": self.usage_prompt, "completion_tokens": self.usage_completion},
+            "cached": self.cached,
         }
 
 
@@ -88,6 +93,17 @@ class ChatService:
         self.rewriter = QueryRewriter(self.settings, self.llm)
         self.departments = DepartmentDirectory.from_settings(self.settings)
         self.answerer = Answerer(self.settings, self.kb.retriever, self.llm, self.rewriter)
+        # 现场演示时几十个人会点同一批问题：第一个算完，后面直接复用
+        gen = self.settings.generation
+        self.cache = (
+            AnswerCache(max_entries=gen.cache_max_entries, ttl_seconds=gen.cache_ttl_seconds)
+            if gen.cache_answers
+            else None
+        )
+        # 排队估算：只用来告诉用户"前面还有几个人"，不参与调度
+        self.queue = QueueGauge(capacity=gen.queue_capacity)
+        # 索引一变，缓存里的答案就可能与知识库不一致：整体作废
+        self.kb.on_sync_done(self._on_sync_done)
 
     # ---- 同步问答 ----
     def chat(
@@ -102,6 +118,26 @@ class ChatService:
         started = time.perf_counter()
         key = self._session_key(session_id, owner)
         history = self.sessions.history_text(key)
+        # 只有"没有上下文的第一问"才查缓存：多轮里的同一个问句答案可能不同
+        cache_key = self._cache_key(question, threshold, history)
+        if cache_key:
+            cached = self.cache.get(cache_key) if self.cache else None
+            if cached is not None:
+                self.sessions.record(
+                    key,
+                    HistoryTurn(
+                        question=question,
+                        answer=str(cached.get("answer", "")),
+                        rewritten_query=str(cached.get("rewritten_query", "")),
+                        refused=bool(cached.get("refused", False)),
+                    ),
+                )
+                logger.info("答案缓存命中：%r", question[:60])
+                return self._cached_reply(session_id, question, cached)
+
+        ticket = self.queue.enter()
+        if ticket.waiting:
+            logger.info("排队中：前面还有 %d 个请求，预计 %.1fs", ticket.position, ticket.eta_seconds)
         self.live.begin(key)
         try:
             result = self.answerer.answer(question, history_text=history, threshold=threshold)
@@ -111,6 +147,10 @@ class ChatService:
         finally:
             latency_ms = (time.perf_counter() - started) * 1000
             self.live.end(latency_ms=latency_ms)
+            self.queue.leave(latency_ms)
+
+        if cache_key:
+            self._store(cache_key, self._payload_from_result(result))
 
         self.sessions.record(
             key,
@@ -152,13 +192,37 @@ class ChatService:
         started = time.perf_counter()
         key = self._session_key(session_id, owner)
         history = self.sessions.history_text(key)
+        cache_key = self._cache_key(question, threshold, history)
+        if cache_key:
+            cached = self.cache.get(cache_key) if self.cache else None
+            if cached is not None:
+                logger.info("答案缓存命中（流式）：%r", question[:60])
+                self.sessions.record(
+                    key,
+                    HistoryTurn(
+                        question=question,
+                        answer=str(cached.get("answer", "")),
+                        rewritten_query=str(cached.get("rewritten_query", "")),
+                        refused=bool(cached.get("refused", False)),
+                    ),
+                )
+                yield from self._cached_events(question, cached)
+                return
+
         answer_text = ""
         refused = False
         refusal_reason: str | None = None
         rewritten = ""
+        extra_queries: list[str] = []
         chunk_ids: list[str] = []
         contacts: list[dict[str, object]] = []
         support_rate: float | None = None
+        final_event: dict[str, object] | None = None
+
+        ticket = self.queue.enter()
+        if ticket.waiting:
+            # 先给一帧"我在排队"，前端能立刻显示位置而不是干等
+            yield {"type": "queued", **ticket.to_dict()}
 
         self.live.begin(key)
         try:
@@ -166,8 +230,12 @@ class ChatService:
                 kind = event.get("type")
                 if kind == "meta":
                     rewritten = str(event.get("rewritten_query", ""))
+                    extra_queries = [str(item) for item in event.get("extra_queries") or []]
                     chunk_ids = [str(item) for item in event.get("retrieved_ids", [])]
+                    if ticket.waiting:
+                        event = {**event, "queue": ticket.to_dict()}
                 elif kind in {"done", "retract"}:
+                    final_event = event
                     answer_text = str(event.get("answer", ""))
                     refused = bool(event.get("refused", kind == "retract"))
                     refusal_reason = event.get("refusal_reason") if kind == "done" else event.get("reason")
@@ -181,6 +249,7 @@ class ChatService:
         finally:
             latency_ms = (time.perf_counter() - started) * 1000
             self.live.end(latency_ms=latency_ms)
+            self.queue.leave(latency_ms)
             if answer_text:
                 self.sessions.record(
                     key,
@@ -203,8 +272,18 @@ class ChatService:
                         "departments": [str(item.get("id")) for item in contacts],
                         "claims_support": support_rate,
                         "stream": True,
+                        "queue_position": ticket.position,
                     }
                 )
+                # 只缓存"真的答出来了"的完整帧：拒答也会变（知识库补上材料后），不缓存
+                if cache_key and final_event is not None and final_event.get("type") == "done":
+                    if not refused and refusal_reason != "llm_error":
+                        self._store(
+                            cache_key,
+                            self._payload_from_event(
+                                final_event, rewritten=rewritten, extra_queries=extra_queries
+                            ),
+                        )
 
     # ---- 辅助 ----
     @staticmethod
@@ -215,6 +294,147 @@ class ChatService:
         同一个人刷新页面仍能续上上下文，换个人拿到同一个 id 也读不到别人的历史。
         """
         return f"{owner}::{session_id}" if owner else session_id
+
+    # ---- 答案缓存 / 排队 ----
+    def _cache_key(self, question: str, threshold: float | None, history: str) -> str | None:
+        """只有"没有上下文的第一问"才查缓存：多轮里的同一句话答案可能不同。"""
+        if self.cache is None or history:
+            return None
+        return self.cache.key(question, threshold)
+
+    def _store(self, key: str, payload: dict[str, object]) -> None:
+        if self.cache is not None:
+            self.cache.set(key, payload)
+
+    def _on_sync_done(self, report: object) -> None:
+        """索引变了，旧答案就可能与知识库不一致——整体作废，宁慢勿错。"""
+        if self.cache is None:
+            return
+        cleared = self.cache.clear()
+        if cleared:
+            logger.info(
+                "知识库同步完成，清空答案缓存 %d 条（本次索引 %s 篇）",
+                cleared,
+                getattr(report, "indexed_docs", "?"),
+            )
+
+    @staticmethod
+    def _citations(payload: dict[str, object]) -> list[Citation]:
+        items = payload.get("citations") or []
+        result: list[Citation] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                result.append(
+                    Citation(
+                        index=int(item.get("index", 0) or 0),
+                        doc_id=str(item.get("doc_id", "")),
+                        doc_name=str(item.get("doc_name", "")),
+                        section_path=str(item.get("section_path", "")),
+                        page=int(item.get("page", 0) or 0),
+                        chunk_id=str(item.get("chunk_id", "")),
+                        quote=str(item.get("quote", "")),
+                        file_version=str(item.get("file_version", "")),
+                        doc_type=str(item.get("doc_type", "")),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    def _cached_reply(
+        self, session_id: str, question: str, payload: dict[str, object]
+    ) -> ChatReply:
+        return ChatReply(
+            session_id=session_id,
+            question=question,
+            answer=str(payload.get("answer", "")),
+            citations=self._citations(payload),
+            refused=bool(payload.get("refused", False)),
+            refusal_reason=payload.get("refusal_reason"),  # type: ignore[arg-type]
+            rewritten_query=str(payload.get("rewritten_query", "")),
+            extra_queries=list(payload.get("extra_queries") or []),  # type: ignore[arg-type]
+            closest_docs=list(payload.get("closest_docs") or []),  # type: ignore[arg-type]
+            contacts=list(payload.get("contacts") or []),  # type: ignore[arg-type]
+            latency_ms=0.0,
+            usage_prompt=int(payload.get("usage_prompt", 0) or 0),
+            usage_completion=int(payload.get("usage_completion", 0) or 0),
+            cached=True,
+        )
+
+    def _cached_events(
+        self, question: str, payload: dict[str, object]
+    ) -> Iterator[dict[str, object]]:
+        """把缓存的答案伪装成一串正常的 SSE 事件，前端无需区分。"""
+        answer = str(payload.get("answer", ""))
+        citations = [dict(item) for item in (payload.get("citations") or []) if isinstance(item, dict)]
+        yield {
+            "type": "meta",
+            "question": question,
+            "rewritten_query": str(payload.get("rewritten_query", "")),
+            "extra_queries": list(payload.get("extra_queries") or []),
+            "retrieval": {"cached": True},
+            "retrieved_ids": [str(item.get("chunk_id")) for item in citations],
+            "closest_docs": list(payload.get("closest_docs") or []),
+            "cached": True,
+        }
+        yield {"type": "token", "text": answer}
+        yield {
+            "type": "done",
+            "answer": answer,
+            "refused": bool(payload.get("refused", False)),
+            "refusal_reason": payload.get("refusal_reason"),
+            "citations": citations,
+            "contacts": list(payload.get("contacts") or []),
+            "claims": {"support_rate": payload.get("claims_support")},
+            "cached": True,
+            "latency_ms": 0.0,
+            "usage": {
+                "prompt_tokens": int(payload.get("usage_prompt", 0) or 0),
+                "completion_tokens": int(payload.get("usage_completion", 0) or 0),
+            },
+        }
+
+    @staticmethod
+    def _payload_from_result(result: AnswerResult) -> dict[str, object]:
+        retrieval = result.diagnostics.get("retrieval") or {}
+        claims = result.diagnostics.get("claims") or {}
+        return {
+            "answer": result.answer,
+            "refused": result.refused,
+            "refusal_reason": result.refusal_reason,
+            "rewritten_query": result.rewritten_query,
+            "extra_queries": list(result.extra_queries),
+            "closest_docs": list(result.closest_docs),
+            "contacts": list(result.contacts),
+            "citations": [citation.to_dict() for citation in result.citations],
+            "claims_support": claims.get("support_rate"),
+            "usage_prompt": result.usage.prompt_tokens,
+            "usage_completion": result.usage.completion_tokens,
+        }
+
+    @staticmethod
+    def _payload_from_event(
+        event: dict[str, object], *, rewritten: str, extra_queries: list[str]
+    ) -> dict[str, object]:
+        claims = event.get("claims") or {}
+        usage = event.get("usage") or {}
+        citations = [dict(item) for item in (event.get("citations") or []) if isinstance(item, dict)]
+        support = claims.get("support_rate") if isinstance(claims, dict) else None
+        return {
+            "answer": str(event.get("answer", "")),
+            "refused": bool(event.get("refused", False)),
+            "refusal_reason": event.get("refusal_reason"),
+            "rewritten_query": rewritten,
+            "extra_queries": list(extra_queries),
+            "closest_docs": list(event.get("closest_docs") or []),
+            "contacts": list(event.get("contacts") or []),
+            "citations": citations,
+            "claims_support": support,
+            "usage_prompt": int(usage.get("prompt_tokens", 0) or 0),  # type: ignore[union-attr]
+            "usage_completion": int(usage.get("completion_tokens", 0) or 0),  # type: ignore[union-attr]
+        }
 
     @staticmethod
     def _log(session_id: str, result: AnswerResult, latency_ms: float) -> None:

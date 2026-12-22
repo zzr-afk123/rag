@@ -171,7 +171,7 @@ rag-assistant/
 │     ├─ console.html        # 运维台（索引状态、同步、手机地址）
 │     ├─ logo.svg            # 自绘品牌标识（示意，可替换为授权校徽）
 │     └─ manifest.webmanifest # 手机"添加到主屏"用
-└─ tests/                    # 626 个用例，全部离线可跑
+└─ tests/                    # 640 个用例，全部离线可跑
 ```
 
 ---
@@ -856,6 +856,45 @@ notify:
 告警在心跳的独立线程里发（`asyncio.to_thread`），不会拖慢 5 秒一次的状态刷新；
 缺配置文件时静默降级为"只写日志与控制台"。通道实现用 `urllib`，没有新增运行期依赖。
 
+### 6.9 答案缓存与排队提示（多人同时试用）
+
+演示时最常见的画面不是 100 个不同的问题，而是**十几个人同时点同一批问题**
+（"在读证明怎么办""休学多久"）。本机一张 8G 卡跑 4B 模型，同一时刻只算得动
+`--parallel` 条（默认 2），第 3 个人开始就得排队——但他看到的是"卡住了"。
+
+两件事一起做，体感差别是数量级的：
+
+| 机制 | 位置 | 行为 |
+|---|---|---|
+| 答案缓存 | `generation/cache.py` | 同问 + 同阈值 + **无多轮历史** → 直接复用上一次的真实答案（毫秒返回） |
+| 排队提示 | `generation/queue.py` | 进来时前面还有几个人，按最近真实耗时估个 ETA，先给一帧 `queued` 再正常出答案 |
+
+配置（`config/settings.yaml` 的 `generation` 段）：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `cache_answers` | `true` | 关掉就每次真算 |
+| `cache_ttl_seconds` | `900` | 15 分钟；知识库补充材料后不必等它过期，同步完会整体清空 |
+| `cache_max_entries` | `256` | LRU 上限，按问句计 |
+| `queue_capacity` | `2` | 与 llama.cpp 的 `--parallel` 保持一致，只用于估 ETA |
+
+刻意不缓存的情况：**拒答**（补上文件后同一个问题就该能答了）、**有历史的多轮**（同一句话在上下文里意思可能不同）、
+**模型异常**（`llm_error` 不该被记住 15 分钟）。索引一变（`kb.on_sync_done`）缓存整体作废——发过期答案比发得慢严重得多。
+
+实测（12 篇 / 97 片段，Qwen3-4B）：
+
+```
+同一个问题连问两次   3286 ms → 2.3 ms（done 帧带 cached=true）
+5 个不同问题并发     queued 帧依次报 position 1..4、ETA 0–17 s，全部正常作答
+```
+
+前端表现：缓存命中时气泡下方多一个「秒回 · 复用刚才的答案」小标签；
+排队时正文位置先出现一行浅蓝提示"前面还有 3 人在回答，预计约 12 秒"，答案开始吐字时自动消失。
+
+容量口径要说清楚：缓存救的是**重复问题**，救不了 100 个各不相同的问题。
+后者的上限由 GPU 决定（见 §9.5 的实测：0.46 问/秒），要真扛住得换 vLLM + 24G 显卡，
+或者把 `RAG_LLM__BASE_URL` 指向云端 API。
+
 ---
 
 ## 7. 自动化与并发（阶段 E）
@@ -1503,7 +1542,7 @@ uvicorn rag_assistant.api.main:app --host 0.0.0.0 --port 8000
 ```powershell
 pip install -r requirements-dev.txt
 python scripts\manage_users.py init --weak-demo-passwords   # 干净检出后先建账号库，见下
-python -m pytest            # 51 个用例文件 · 626 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
+python -m pytest            # 52 个用例文件 · 640 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
 ```
 
 两条与"能不能跑起来"直接相关的约定：
@@ -1529,6 +1568,7 @@ python -m pytest            # 51 个用例文件 · 626 passed · 本机 CI 模�
 | **test_auth** | 密码哈希与校验、会话过期/伪造、登录成功与失败、学生/部门/访客的 401 与 403、登出、登录限流 |
 | **test_claims** | 切句与编号继承、词面覆盖、数字硬校验、改标（含 margin 门槛）、strict 删句、删句比例兜底、引导句/元陈述豁免、与 Answerer/流式集成 |
 | **test_chat_service** | 端到端单轮/多轮、会话隔离、拒答记录、reset、流式落库、qa.jsonl 落盘 |
+| **test_cache** | 问句归一化与阈值分档、TTL 过期、LRU 边界、深拷贝隔离、排队位置/ETA 估算、同问第二次走缓存、有历史不缓存、流式重放、同步后清空 |
 | **test_api** | `/health`、`/kb/status`、`/chat`（作答/拒答/422 校验/会话隔离）、`/chat/stream` 的 SSE 帧解析、`/kb/sync` 的 202 与 200 两条路径、`/` 返回页面 |
 | **test_jobs** | 单飞约束（并发 409）、状态流转、`wait` 超时、失败与部分失败标记、`run_inline` 同步语义 |
 | **test_lock** | 读锁并发、写锁独占、**写者优先**（新读者让路）、读/写超时抛 409、文件锁独占与过期回收、IndexLock 门面 |

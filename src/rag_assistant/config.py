@@ -239,6 +239,14 @@ class GenerationConfig:
     claim_reassign_margin: float = 0.15 # 改标需比原引用高出的覆盖差
     claim_max_drop_ratio: float = 0.5   # strict 模式删句比例上限，超出则退回只改标
     claim_number_guard: bool = True     # 金额/天数等阿拉伯数字必须出现在原文
+    # ---- 答案缓存：同问 + 同索引状态直接复用（几十人问同一批问题时的救命开关）----
+    # 缓存的仍是"真实检索 + 真实模型"的产物，不改变口径；索引一更新就整体清空。
+    cache_answers: bool = True
+    cache_ttl_seconds: float = 900.0    # 15 分钟；超过就当没有
+    cache_max_entries: int = 256        # LRU 上限，按"问句"计
+    # ---- 排队估算：模型并发槽位数（与 llama.cpp 的 --parallel 保持一致）----
+    # 只用于给用户显示"前面还有几个人、大概等多久"，不参与调度。
+    queue_capacity: int = 2
     refuse_text: str = "当前知识库中未找到相关依据，建议咨询对应部门或人工客服。"
     disclaimer: str = "提示：以上内容依据知识库原文整理，具体以原文件为准，请以最新发布版本为准。"
 
@@ -540,6 +548,12 @@ class Settings:
             raise ConfigError("generation.refuse_text 不能为空（拒答话术参与评测匹配）")
         if self.session.max_turns < 1:
             raise ConfigError("session.max_turns 至少为 1")
+        if self.generation.cache_ttl_seconds <= 0:
+            raise ConfigError("generation.cache_ttl_seconds 必须为正数（秒）")
+        if self.generation.cache_max_entries < 1:
+            raise ConfigError("generation.cache_max_entries 至少为 1")
+        if self.generation.queue_capacity < 1:
+            raise ConfigError("generation.queue_capacity 至少为 1（与 llama.cpp 的 --parallel 一致）")
         if self.dept_console.upload_max_mb < 1:
             raise ConfigError("dept_console.upload_max_mb 至少为 1（MB）")
         if self.dept_console.upload_rate_per_min < 0:

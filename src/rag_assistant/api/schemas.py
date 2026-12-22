@@ -85,6 +85,7 @@ class ChatResponse(BaseModel):
     )
     latency_ms: float = 0.0
     usage: UsageOut = Field(default_factory=UsageOut)
+    cached: bool = Field(default=False, description="是否直接复用了答案缓存（同问、索引未变）")
 
     @classmethod
     def from_reply(cls, reply: Any) -> "ChatResponse":
@@ -104,6 +105,7 @@ class ChatResponse(BaseModel):
                 prompt_tokens=reply.usage_prompt,
                 completion_tokens=reply.usage_completion,
             ),
+            cached=bool(getattr(reply, "cached", False)),
         )
 
 

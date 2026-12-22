@@ -154,6 +154,8 @@ class KnowledgeBase:
             self.settings.resolve(self.settings.sync.lock_file).with_name(".sync-task.lock"),
             stale_seconds=self.settings.sync.stale_lock_s,
         )
+        #: 同步完成后的回调（答案缓存用它作废旧答案）
+        self._sync_hooks: list[Any] = []
         self.retriever = HybridRetriever(
             self.settings,
             self.embedder,
@@ -336,7 +338,21 @@ class KnowledgeBase:
             :class:`SyncReport`，含每个失败文件的原因与锁等待时间。
         """
         with self._task_lock.hold(timeout=0.0):
-            return self._sync_unlocked(rebuild=rebuild, limit=limit)
+            report = self._sync_unlocked(rebuild=rebuild, limit=limit)
+        # 索引变了：上层（答案缓存）需要知道，才能把可能过期的答案作废
+        self._notify_sync_done(report)
+        return report
+
+    def on_sync_done(self, callback: Any) -> None:
+        """注册"同步完成后"的回调（参数是 :class:`SyncReport`）。"""
+        self._sync_hooks.append(callback)
+
+    def _notify_sync_done(self, report: SyncReport) -> None:
+        for hook in list(self._sync_hooks):
+            try:
+                hook(report)
+            except Exception:  # noqa: BLE001 - 回调失败不能影响同步结果
+                logger.warning("同步完成回调执行失败", exc_info=True)
 
     def _sync_unlocked(
         self,

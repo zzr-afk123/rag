@@ -121,6 +121,14 @@ generation:
   claim_reassign_margin: 0.15 # 改标门槛：新章节覆盖须比原引高出这么多
   claim_max_drop_ratio: 0.5   # strict 下删句比例上限，超出就退回只改标
   claim_number_guard: true    # 金额/天数/期限等阿拉伯数字必须出现在原文中
+  # ---- 答案缓存：同一批问题被很多人同时问时，第一个人算完后面直接复用 ----
+  # 缓存的仍是真实检索 + 真实模型的产物；索引一更新（同步完成）就整体清空。
+  cache_answers: true
+  cache_ttl_seconds: 900      # 15 分钟
+  cache_max_entries: 256      # LRU 上限（按问句计）
+  # ---- 排队估算：与 llama.cpp 的 --parallel 保持一致 ----
+  # 只用于告诉用户"前面还有几个人、大概等多久"，不参与调度。
+  queue_capacity: 2
   # 以下两段文案由代码追加/替换，不交给 LLM 自由发挥
   refuse_text: "当前知识库中未找到相关依据，建议咨询对应部门或人工客服。"
   disclaimer: "提示：以上内容依据知识库原文整理，具体以原文件为准，请以最新发布版本为准。"

@@ -205,6 +205,12 @@
 
   .meta { margin-top: 10px; font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 12px; }
   .meta .pill { background: #f1f5fb; border-radius: 999px; padding: 2px 9px; }
+  /* 排队提示：前面还有几个人在算 */
+  .queuehint {
+    margin: 4px 0 0; padding: 7px 11px; border-radius: 8px;
+    background: #f4f8ff; border: 1px dashed #c7d9f2;
+    font-size: 12.6px; color: #4a6b96;
+  }
 
   /* ---------- 引用来源 ---------- */
   .sources { margin-top: 14px; border-top: 1px dashed var(--line); padding-top: 12px; }
@@ -873,8 +879,34 @@
     });
   }
 
+  function showQueue(view, event) {
+    if (!view.queueHint) {
+      var hint = document.createElement('div');
+      hint.className = 'queuehint';
+      view.root.insertBefore(hint, view.body);
+      view.queueHint = hint;
+    }
+    var position = event.position || 0;
+    var eta = Math.round(event.eta_seconds || 0);
+    if (!position) {
+      view.queueHint.textContent = '正在准备回答…';
+    } else if (eta < 1) {
+      view.queueHint.textContent = '前面还有 ' + position + ' 人在回答，马上轮到你了…';
+    } else {
+      view.queueHint.textContent = '前面还有 ' + position + ' 人在回答，预计约 ' + eta + ' 秒，请稍候…';
+    }
+  }
+
+  function clearQueue(view) {
+    if (view.queueHint) {
+      view.queueHint.remove();
+      view.queueHint = null;
+    }
+  }
+
   function finalize(view, payload) {
     view.finalized = true;
+    clearQueue(view);
     view.body.classList.remove('caret');
     view.citations = payload.citations || [];
     var parts = splitSources(payload.answer || '');
@@ -895,6 +927,7 @@
     if (payload.refused) view.root.classList.add('refused');
 
     var bits = [];
+    if (payload.cached) bits.push('秒回 · 复用刚才的答案');
     if (payload.refused) {
       bits.push('未找到可靠依据' + (payload.refusal_reason ? '（' + payload.refusal_reason + '）' : ''));
     }
@@ -932,8 +965,12 @@
     try { event = JSON.parse(payload); } catch (e) { return; }
 
     if (event.type === 'token') {
+      clearQueue(view);
       view.body.textContent += event.text || '';
       view.root.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    } else if (event.type === 'queued') {
+      // 模型同一时刻只算得动 2 条：排在后面时先告诉用户位置，别让人以为卡死了
+      showQueue(view, event);
     } else if (event.type === 'error') {
       // 服务端异常（例如模型掉线）：给出可读提示，不留一个永远闪的光标
       view.finalized = true;
