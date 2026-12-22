@@ -58,6 +58,14 @@ PRIORITIES = ("low", "default", "high", "urgent")
 #: ntfy 的 priority 取值（4=high, 5=max，max 会突破免打扰并震动）
 _NTFY_PRIORITY = {"low": 2, "default": 3, "high": 4, "urgent": 5}
 
+#: 状态严重度：用来判断"这条告警是不是升级了"（升级的必须发出去，不能被冷却吞掉）。
+_STATE_SEVERITY = {"OK": 0, "WARN": 1, "DOWN": 2}
+
+
+def _severity(state: str) -> int:
+    """未知状态按 WARN 处理，避免把新状态误当成"最严重"。"""
+    return _STATE_SEVERITY.get(state, 1)
+
 DEFAULT_CONFIG_PATH = "config/notify.yaml"
 DEFAULT_TIMEOUT = 8.0
 
@@ -238,8 +246,12 @@ class AlertState:
             return None
 
         if previous != state:
-            # 状态变化本身就是一条新信息：立刻发，但别突破冷却（防止抖动刷屏）
-            if not self._sent_any or moment - self._last_sent >= min(self.cooldown_seconds, 30.0):
+            # 状态变化本身就是一条新信息：立刻发，但别突破冷却（防止抖动刷屏）。
+            # 例外：严重度升级（WARN → DOWN）必须发出去——现场最想收到的就是这条，
+            # 而它通常发生在首次告警后十几秒，正好落在冷却窗口里被吞掉过。
+            escalated = _severity(state) > _severity(previous) and previous != ""
+            floor = 10.0 if escalated else min(self.cooldown_seconds, 30.0)
+            if not self._sent_any or moment - self._last_sent >= floor:
                 self._last_sent = moment
                 self._sent_any = True
                 return "alert"

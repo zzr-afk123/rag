@@ -137,6 +137,16 @@ def test_alert_state_alerts_once_then_repeats() -> None:
     assert state.observe("OK", now=310) is None
 
 
+def test_alert_state_escalation_ignores_the_cooldown() -> None:
+    """首次告警 27 秒后恶化成 DOWN：冷却没到，也必须发出去。"""
+    state = AlertState(cooldown_seconds=300, repeat_seconds=1800, notify_recovery=True)
+
+    assert state.observe("WARN", now=0) == "alert"
+    assert state.observe("DOWN", now=27) == "alert"  # 升级：不受 300s 冷却限制
+    assert state.observe("WARN", now=30) is None  # 抖动回去不重复发
+    assert state.observe("DOWN", now=40) == "alert"  # 再次升级，间隔 > 10s 就发
+
+
 def test_alert_state_can_stay_quiet_on_recovery() -> None:
     state = AlertState(cooldown_seconds=30, repeat_seconds=100, notify_recovery=False)
 
