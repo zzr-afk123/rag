@@ -26,7 +26,7 @@ from .generation.queue import QueueGauge, Ticket
 from .generation.rewriter import QueryRewriter
 from .insights.live import LiveTracker
 from .kb import KnowledgeBase
-from .llm import LLMClient, get_llm
+from .llm import LLMClient, get_guest_llm, get_llm
 from .logging_setup import get_logger, log_qa
 from .session.store import HistoryTurn, SessionManager
 
@@ -81,6 +81,7 @@ class ChatService:
         *,
         kb: KnowledgeBase | None = None,
         llm: LLMClient | None = None,
+        guest_llm: LLMClient | None = None,
         sessions: SessionManager | None = None,
         live: LiveTracker | None = None,
     ) -> None:
@@ -93,6 +94,21 @@ class ChatService:
         self.rewriter = QueryRewriter(self.settings, self.llm)
         self.departments = DepartmentDirectory.from_settings(self.settings)
         self.answerer = Answerer(self.settings, self.kb.retriever, self.llm, self.rewriter)
+        # 访客走云端、登录用户走本地：两个后端各建一套 answerer/rewriter，
+        # 请求进来时按身份选，模型侧完全不用关心调用方是谁。
+        # 显式传入 llm（测试/自定义装配）时不再自动探测云端配置，避免意外联网。
+        if guest_llm is not None:
+            self.guest_llm: LLMClient | None = guest_llm
+        elif llm is not None:
+            self.guest_llm = None
+        else:
+            self.guest_llm = get_guest_llm(self.settings)
+        self.guest_answerer: Answerer | None = None
+        if self.guest_llm is not None:
+            guest_rewriter = QueryRewriter(self.settings, self.guest_llm)
+            self.guest_answerer = Answerer(
+                self.settings, self.kb.retriever, self.guest_llm, guest_rewriter
+            )
         # 现场演示时几十个人会点同一批问题：第一个算完，后面直接复用
         gen = self.settings.generation
         self.cache = (
@@ -105,6 +121,17 @@ class ChatService:
         # 索引一变，缓存里的答案就可能与知识库不一致：整体作废
         self.kb.on_sync_done(self._on_sync_done)
 
+    # ---- 模型选择 ----
+    def _pick(self, role: str | None) -> tuple[Answerer, str]:
+        """按身份选后端：``guest`` 且有云端配置走云端，其余走主模型。
+
+        返回 ``(answerer, audience)``；``audience`` 进缓存 key，避免访客的云端答案
+        被登录用户复用（两边模型不同，答案措辞与耗时都不同）。
+        """
+        if role == "guest" and self.guest_answerer is not None:
+            return self.guest_answerer, "guest"
+        return self.answerer, "user"
+
     # ---- 同步问答 ----
     def chat(
         self,
@@ -113,13 +140,15 @@ class ChatService:
         *,
         threshold: float | None = None,
         owner: str | None = None,
+        role: str | None = None,
     ) -> ChatReply:
-        """一问一答（阻塞）。``owner`` 非空时会话按用户隔离。"""
+        """一问一答（阻塞）。``owner`` 非空时会话按用户隔离；``role=guest`` 走云端模型。"""
         started = time.perf_counter()
+        answerer, audience = self._pick(role)
         key = self._session_key(session_id, owner)
         history = self.sessions.history_text(key)
         # 只有"没有上下文的第一问"才查缓存：多轮里的同一个问句答案可能不同
-        cache_key = self._cache_key(question, threshold, history)
+        cache_key = self._cache_key(question, threshold, history, audience=audience)
         if cache_key:
             cached = self.cache.get(cache_key) if self.cache else None
             if cached is not None:
@@ -132,7 +161,7 @@ class ChatService:
                         refused=bool(cached.get("refused", False)),
                     ),
                 )
-                logger.info("答案缓存命中：%r", question[:60])
+                logger.info("答案缓存命中：%r（%s）", question[:60], audience)
                 return self._cached_reply(session_id, question, cached)
 
         ticket = self.queue.enter()
@@ -140,7 +169,7 @@ class ChatService:
             logger.info("排队中：前面还有 %d 个请求，预计 %.1fs", ticket.position, ticket.eta_seconds)
         self.live.begin(key)
         try:
-            result = self.answerer.answer(question, history_text=history, threshold=threshold)
+            result = answerer.answer(question, history_text=history, threshold=threshold)
         except Exception as exc:  # noqa: BLE001 - 记一笔再抛给上层做异常映射
             self.live.record_error(type(exc).__name__, question[:200])
             raise
@@ -187,16 +216,18 @@ class ChatService:
         *,
         threshold: float | None = None,
         owner: str | None = None,
+        role: str | None = None,
     ) -> Iterator[dict[str, object]]:
         """流式问答：原样转发 ``Answerer.stream`` 的事件，并在结束时记录会话与日志。"""
         started = time.perf_counter()
+        answerer, audience = self._pick(role)
         key = self._session_key(session_id, owner)
         history = self.sessions.history_text(key)
-        cache_key = self._cache_key(question, threshold, history)
+        cache_key = self._cache_key(question, threshold, history, audience=audience)
         if cache_key:
             cached = self.cache.get(cache_key) if self.cache else None
             if cached is not None:
-                logger.info("答案缓存命中（流式）：%r", question[:60])
+                logger.info("答案缓存命中（流式）：%r（%s）", question[:60], audience)
                 self.sessions.record(
                     key,
                     HistoryTurn(
@@ -226,7 +257,7 @@ class ChatService:
 
         self.live.begin(key)
         try:
-            for event in self.answerer.stream(question, history_text=history, threshold=threshold):
+            for event in answerer.stream(question, history_text=history, threshold=threshold):
                 kind = event.get("type")
                 if kind == "meta":
                     rewritten = str(event.get("rewritten_query", ""))
@@ -296,11 +327,22 @@ class ChatService:
         return f"{owner}::{session_id}" if owner else session_id
 
     # ---- 答案缓存 / 排队 ----
-    def _cache_key(self, question: str, threshold: float | None, history: str) -> str | None:
-        """只有"没有上下文的第一问"才查缓存：多轮里的同一句话答案可能不同。"""
+    def _cache_key(
+        self,
+        question: str,
+        threshold: float | None,
+        history: str,
+        *,
+        audience: str = "user",
+    ) -> str | None:
+        """只有"没有上下文的第一问"才查缓存：多轮里的同一句话答案可能不同。
+
+        ``audience`` 区分"访客（云端模型）"与"登录用户（本地模型）"：
+        两边后端不同，答案不能互相复用。
+        """
         if self.cache is None or history:
             return None
-        return self.cache.key(question, threshold)
+        return f"{audience}|{self.cache.key(question, threshold)}"
 
     def _store(self, key: str, payload: dict[str, object]) -> None:
         if self.cache is not None:

@@ -75,10 +75,26 @@ class LLMConfig:
     fallback_provider: str = ""
     fallback_base_url: str = ""
     fallback_model: str = ""
+    #: 访客专用模型（可选）：配置后，``role=guest`` 的请求走云端，登录用户仍用主模型。
+    #: 典型用法：主模型 = 本地 Qwen（数据不出校），访客走云端 flash（省显存、更快）。
+    guest_provider: str = ""
+    guest_model: str = ""
+    guest_base_url: str = ""
+    guest_api_key_env: str = "DEEPSEEK_GUEST_API_KEY"
+    guest_api_key: str = field(default="", repr=False)
+    guest_timeout_s: int = 30
+    guest_max_tokens: int = 1200
+    #: 访客模型的额外请求参数，原样塞进 payload（如关掉思考：``{thinking: {type: disabled}}``）
+    guest_model_kwargs: dict[str, object] = field(default_factory=dict)
 
     @property
     def has_fallback(self) -> bool:
         return bool(self.fallback_provider.strip() and self.fallback_model.strip())
+
+    @property
+    def has_guest(self) -> bool:
+        """是否配置了访客专用模型（只看 provider/model，Key 缺失时运行期回落到主模型）。"""
+        return bool(self.guest_provider.strip() and self.guest_model.strip())
 
     @property
     def is_local(self) -> bool:
@@ -619,6 +635,8 @@ def collect_env_overrides(env: Mapping[str, str]) -> dict[str, str]:
         overrides["llm.api_key"] = env["DEEPSEEK_API_KEY"].strip()
     if env.get("DEEPSEEK_BASE_URL"):
         overrides["llm.base_url"] = env["DEEPSEEK_BASE_URL"].strip()
+    if env.get("DEEPSEEK_GUEST_API_KEY"):
+        overrides["llm.guest_api_key"] = env["DEEPSEEK_GUEST_API_KEY"].strip()
 
     force_mock = (env.get("RAG_FORCE_MOCK") or "").strip().lower()
     if force_mock in {"1", "true", "yes", "on"}:
@@ -731,6 +749,9 @@ def build_settings(
         key_env = str(llm_raw.get("api_key_env", "DEEPSEEK_API_KEY"))
         if not llm_raw.get("api_key"):
             llm_raw["api_key"] = env_map.get(key_env, "").strip()
+        guest_key_env = str(llm_raw.get("guest_api_key_env", "DEEPSEEK_GUEST_API_KEY"))
+        if not llm_raw.get("guest_api_key"):
+            llm_raw["guest_api_key"] = env_map.get(guest_key_env, "").strip()
 
     settings = _build_dataclass(Settings, {**merged, "root": root})
     settings.validate()

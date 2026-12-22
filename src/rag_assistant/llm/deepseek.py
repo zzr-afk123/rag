@@ -75,7 +75,10 @@ class DeepSeekLLM(LLMClient):
             max_tokens=self._config.max_tokens,
             timeout=self._config.timeout_s,
             max_retries=self._config.max_retries,
-            **({"model_kwargs": dict(self._config.model_kwargs)} if self._config.model_kwargs else {}),
+            # 额外参数必须走 extra_body（原样并入请求体）。放在 model_kwargs 里会被
+            # langchain-openai 当成 create() 的关键字参数，新版 SDK 直接
+            # ``TypeError: unexpected keyword argument 'thinking'``。
+            **({"extra_body": dict(self._config.model_kwargs)} if self._config.model_kwargs else {}),
         )
         return self._client
 

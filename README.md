@@ -171,7 +171,7 @@ rag-assistant/
 │     ├─ console.html        # 运维台（索引状态、同步、手机地址）
 │     ├─ logo.svg            # 自绘品牌标识（示意，可替换为授权校徽）
 │     └─ manifest.webmanifest # 手机"添加到主屏"用
-└─ tests/                    # 640 个用例，全部离线可跑
+└─ tests/                    # 645 个用例，全部离线可跑
 ```
 
 ---
@@ -258,6 +258,49 @@ $env:RAG_LLM__MODEL    = "qwen3-4b-instruct-2507"
 为什么不写进 `settings.yaml`：那里是**默认值**，改动会同时影响单测与命令行工具的默认行为；
 本地模型属于"这台机器"的选择，用环境变量注入更干净（`RAG_<SECTION>__<KEY>` 覆盖规则见 §3.1）。
 
+
+### 3.1.1 访客走云端、登录用户走本地（可选）
+
+现场演示时最怕两件事：访客把本地显卡占满、访客把本地模型问崩。做法是把**访客**分流到云端，
+登录用户继续用本地——两份后端各建一套 answerer，请求进来按 `role` 选。
+
+```yaml
+# config/settings.yaml 的 llm 段（Key 只从环境变量读）
+llm:
+  guest_provider: deepseek
+  guest_model: deepseek-flash
+  guest_base_url: https://api.deepseek.com/v1
+  guest_api_key_env: DEEPSEEK_GUEST_API_KEY
+  guest_timeout_s: 30
+  guest_max_tokens: 1200
+  guest_model_kwargs:
+    thinking:
+      type: disabled      # flash 默认先"想"一段，关掉后首字更快、更省 token
+```
+
+```powershell
+# .env（不进仓库）
+DEEPSEEK_GUEST_API_KEY=sk-...
+```
+
+行为细则：
+
+| 情况 | 走哪个后端 |
+|---|---|
+| `role=guest`（`/auth/guest` 登录或未登录的访客） | `guest_*` 指定的云端模型 |
+| 学生 / 部门 / 管理员 | `llm.provider` 主模型（本地 Qwen 或 DeepSeek） |
+| 配了 `guest_*` 但没给 Key | 记一条 WARNING，访客回落到主模型（宁可慢，不给访客看 401） |
+| 只配 `guest_provider: mock` | 视为未配置 |
+
+两个容易踩的点：
+
+1. **改写在访客链路上也走云端**：访客一次提问是两次云端调用（改写 + 生成），
+   实测本机到 `api.deepseek.com` 单次往返 1.3–1.6s，端到端约 3.4s；本地链路是 1.8s。
+   所以访客分流的目的**不是更快，而是不占显卡、不拖慢登录用户**。
+2. **缓存按身份隔离**：缓存 key 带 `guest|` / `user|` 前缀，访客的云端答案不会被登录用户复用
+   （措辞、耗时、甚至引用顺序都不同）。
+
+`/health` 里多一个 `guest_llm` 字段，值是 `deepseek-flash` 就表示分流已生效。
 
 ### 3.2 换模型前先跑冒烟
 
@@ -1542,7 +1585,7 @@ uvicorn rag_assistant.api.main:app --host 0.0.0.0 --port 8000
 ```powershell
 pip install -r requirements-dev.txt
 python scripts\manage_users.py init --weak-demo-passwords   # 干净检出后先建账号库，见下
-python -m pytest            # 52 个用例文件 · 640 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
+python -m pytest            # 53 个用例文件 · 645 passed · 本机 CI 模式（RAG_FORCE_MOCK=1）约 8 分钟，不联网、不装 torch
 ```
 
 两条与"能不能跑起来"直接相关的约定：
@@ -1569,6 +1612,7 @@ python -m pytest            # 52 个用例文件 · 640 passed · 本机 CI 模�
 | **test_claims** | 切句与编号继承、词面覆盖、数字硬校验、改标（含 margin 门槛）、strict 删句、删句比例兜底、引导句/元陈述豁免、与 Answerer/流式集成 |
 | **test_chat_service** | 端到端单轮/多轮、会话隔离、拒答记录、reset、流式落库、qa.jsonl 落盘 |
 | **test_cache** | 问句归一化与阈值分档、TTL 过期、LRU 边界、深拷贝隔离、排队位置/ETA 估算、同问第二次走缓存、有历史不缓存、流式重放、同步后清空 |
+| **test_guest_llm** | 访客云端客户端构造（缺 Key 返回 None）、role=guest 走云端、登录用户仍走本地、缓存按身份隔离 |
 | **test_api** | `/health`、`/kb/status`、`/chat`（作答/拒答/422 校验/会话隔离）、`/chat/stream` 的 SSE 帧解析、`/kb/sync` 的 202 与 200 两条路径、`/` 返回页面 |
 | **test_jobs** | 单飞约束（并发 409）、状态流转、`wait` 超时、失败与部分失败标记、`run_inline` 同步语义 |
 | **test_lock** | 读锁并发、写锁独占、**写者优先**（新读者让路）、读/写超时抛 409、文件锁独占与过期回收、IndexLock 门面 |

@@ -49,6 +49,7 @@ def health(
         llm_fallback=str(route_info.get("fallback", "")),
         llm_active=str(route_info.get("active", "")),
         llm_note=llm_note(service.llm),
+        guest_llm=getattr(service.guest_llm, "model", "") or "",
         public_url=settings.server.public_url,
         online=int(snapshot.get("online", 0)),
         questions_per_minute=int(snapshot.get("questions_per_minute", 0)),

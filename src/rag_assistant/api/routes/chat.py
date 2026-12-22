@@ -54,6 +54,12 @@ def _owner(request: Request) -> str | None:
     return getattr(user, "id", None) or None
 
 
+def _role(request: Request) -> str | None:
+    """当前身份的角色：``guest`` 走云端模型，其余走本地模型。"""
+    user = getattr(request.state, "user", None)
+    return getattr(user, "role", None) or None
+
+
 def _threshold(request: Request, body: ChatRequest) -> float | None:
     """相关性阈值以**服务端配置**为准，客户端只能建议。
 
@@ -77,7 +83,11 @@ def chat(
 ) -> ChatResponse:
     """一次性返回完整回答与引用来源。"""
     reply = service.chat(
-        body.session_id, body.question, threshold=_threshold(request, body), owner=_owner(request)
+        body.session_id,
+        body.question,
+        threshold=_threshold(request, body),
+        owner=_owner(request),
+        role=_role(request),
     )
     return ChatResponse.from_reply(reply)
 
@@ -88,6 +98,7 @@ def chat_stream(
 ) -> StreamingResponse:
     """流式返回：``meta`` → 若干 ``token`` → ``done``（或 ``retract``）。"""
     owner = _owner(request)
+    role = _role(request)
 
     def generate() -> Iterator[str]:
         try:
@@ -96,6 +107,7 @@ def chat_stream(
                 body.question,
                 threshold=_threshold(request, body),
                 owner=owner,
+                role=role,
             ):
                 yield _sse_frame(event)
         except Exception as exc:  # noqa: BLE001 - 流已开始，只能以事件形式报错

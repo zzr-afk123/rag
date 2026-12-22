@@ -247,7 +247,9 @@ def test_model_kwargs_passthrough(base_config: dict[str, Any], project: Any) -> 
         env={},
     )
     client = DeepSeekLLM(settings.llm)._ensure_client()
-    assert client.model_kwargs.get("chat_template_kwargs") == {"enable_thinking": False}
+    # 额外参数走 extra_body（原样并入请求体）；放 model_kwargs 会被当成 create() 的
+    # 关键字参数，新版 openai SDK 直接报 unexpected keyword argument。
+    assert client.extra_body.get("chat_template_kwargs") == {"enable_thinking": False}
 
 
 def test_reasoning_extraction() -> None:

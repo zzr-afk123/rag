@@ -20,6 +20,7 @@ __all__ = [
     "MockLLM",
     "OpenAICompatLLM",
     "assistant_message",
+    "get_guest_llm",
     "get_llm",
     "llm_note",
     "system_message",
@@ -61,6 +62,45 @@ def _tag(client: LLMClient, note: str) -> LLMClient:
 def llm_note(client: LLMClient) -> str:
     """取出 ``_tag`` 写的说明（路由器取主模型那条）。"""
     return str(getattr(client, "note", "") or "")
+
+
+def get_guest_llm(settings: Settings) -> LLMClient | None:
+    """构造"访客专用"的 LLM；没配或拿不到 Key 时返回 ``None``。
+
+    为什么单独一个客户端而不是在 prompt 里区分：访客与登录用户用的是**两个不同的
+    推理后端**（云端 flash vs 本地 Qwen），在服务层按身份选客户端，模型侧完全无感。
+    Key 缺失时返回 ``None``，调用方回落到主模型——宁可慢，也不要让访客看到报错。
+    """
+    config = settings.llm
+    if not config.has_guest:
+        return None
+    if (config.guest_provider or "").strip().lower() == "mock":
+        return None
+    guest_config = replace(
+        config,
+        provider=config.guest_provider,
+        model=config.guest_model,
+        base_url=config.guest_base_url or config.base_url,
+        api_key=config.guest_api_key,
+        api_key_env=config.guest_api_key_env,
+        timeout_s=config.guest_timeout_s,
+        max_tokens=config.guest_max_tokens,
+        model_kwargs=dict(config.guest_model_kwargs or {}),
+        fallback_provider="",
+        fallback_base_url="",
+        fallback_model="",
+    )
+    client = OpenAICompatLLM(guest_config)
+    if not client.configured:
+        import logging
+
+        logging.getLogger("rag_assistant.llm").warning(
+            "配置了 llm.guest_*（%s）但没有 %s，访客请求回落到主模型",
+            config.guest_model,
+            config.guest_api_key_env,
+        )
+        return None
+    return _tag(client, f"访客使用云端模型 {config.guest_model}（主模型仅服务登录用户）")
 
 
 def get_llm(settings: Settings) -> LLMClient:

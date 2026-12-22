@@ -179,6 +179,8 @@ class HealthResponse(BaseModel):
     llm_active: str = ""
     #: 为什么是当前这个模型（尤其是回落到 mock 的原因），给值班的人看
     llm_note: str = ""
+    #: 访客专用模型（role=guest 走这个后端）；未配置时为空
+    guest_llm: str = ""
     #: 配置里的对外域名（server.public_url），未配置时为空
     public_url: str = ""
     #: 最近 5 分钟有过提问的会话数（内存近似值，单进程）
