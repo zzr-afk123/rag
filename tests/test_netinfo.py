@@ -7,6 +7,14 @@ import pytest
 from rag_assistant.api import netinfo
 
 
+@pytest.fixture(autouse=True)
+def _clear_url_cache() -> None:
+    """build_urls 有 30 秒缓存，用例之间必须清掉，否则前一个用例的地址会被复用。"""
+    netinfo._URL_CACHE.clear()
+    yield
+    netinfo._URL_CACHE.clear()
+
+
 def test_build_urls_for_loopback_stays_loopback() -> None:
     assert netinfo.build_urls("127.0.0.1", 8000) == ["http://127.0.0.1:8000/"]
 

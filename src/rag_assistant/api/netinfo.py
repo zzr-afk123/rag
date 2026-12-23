@@ -16,6 +16,7 @@ IPv6 字面上必须加方括号（``http://[2408::1]:8000/``），否则 URL �
 from __future__ import annotations
 
 import socket
+import time
 
 _VIRTUAL_PREFIXES = ("172.17.", "172.18.", "172.19.", "172.2", "169.254.")
 
@@ -97,16 +98,33 @@ def lan_ipv6_addresses() -> list[str]:
     return sorted(addresses)
 
 
+_URL_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
+_URL_TTL = 30.0
+
+
 def build_urls(host: str, port: int) -> list[str]:
     """按绑定地址生成可访问 URL。
 
     ``host`` 为 ``0.0.0.0`` / ``::`` 时返回全部局域网地址（IPv4 在前、IPv6 在后）；
     否则只返回该地址。
+
+    结果缓存 30 秒：探测要查一次主机名的地址（走 DNS/解析器，实测几十到上百毫秒），
+    而 ``/health`` 是最常被轮询的接口，不缓存会白白把每次探活拖慢一个数量级。
     """
+    key = (host, port)
+    now = time.monotonic()
+    hit = _URL_CACHE.get(key)
+    if hit and now - hit[0] < _URL_TTL:
+        return list(hit[1])
+
     if host in {"0.0.0.0", "::", ""}:
         urls = [f"http://{ip}:{port}/" for ip in lan_ipv4_addresses()]
         urls += [f"http://[{ip}]:{port}/" for ip in lan_ipv6_addresses()]
-        return urls or [f"http://127.0.0.1:{port}/"]
-    if ":" in host:  # 直接绑 IPv6 时同样要加方括号
-        return [f"http://[{host}]:{port}/"]
-    return [f"http://{host}:{port}/"]
+        urls = urls or [f"http://127.0.0.1:{port}/"]
+    elif ":" in host:  # 直接绑 IPv6 时同样要加方括号
+        urls = [f"http://[{host}]:{port}/"]
+    else:
+        urls = [f"http://{host}:{port}/"]
+
+    _URL_CACHE[key] = (now, urls)
+    return list(urls)

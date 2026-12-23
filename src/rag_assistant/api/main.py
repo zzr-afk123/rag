@@ -229,6 +229,7 @@ def create_app(
         rate_limit_per_min=cfg.server.rate_limit_per_min,
         dept_token="" if auth_enabled else cfg.dept_console.token,
         trust_forwarded_for=cfg.server.trust_forwarded_for,
+        cookie_name=cfg.auth.cookie_name,
     )
     # 后加的中间件在最外层：先鉴权（谁能进），再令牌/限流
     app.add_middleware(

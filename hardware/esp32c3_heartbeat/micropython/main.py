@@ -32,15 +32,21 @@ except ImportError:
     ssd1306 = None
 
 # ---------------------------------------------------------------- 硬件配置
-# 本板只做屏幕显示（蜂鸣器已按需求移除）。
-I2C_CANDIDATES = ((8, 9), (4, 5), (6, 7))  # (SDA, SCL) 依次尝试
+# 屏幕：I2C（SDA/SCL 见下）；蜂鸣器：3 针模块（VCC/GND/I-O），I-O 接 GPIO5。
+I2C_CANDIDATES = ((8, 9), (6, 7))  # (SDA, SCL) 依次尝试；(4,5) 让给蜂鸣器
 I2C_FREQ = 400_000
 SCREEN_W, SCREEN_H = 128, 64
 SCREEN_CONTRAST = 0x6A          # 0x00-0xFF；觉得暗就往上调，过曝就往下调
 
+BUZZER_ENABLED = True
+BUZZER_PIN = 5                  # 3 针模块的 I-O；不要用 0/1/2（strapping）或 18/19（USB）
+# 三针模块（VCC / GND / I-O）多数是低电平触发：I-O 拉低才响。
+# 实测这只会"驱动高电平还是静音"，所以静音时不驱动任何电平、直接放开引脚（见 Buzzer.off）。
+BUZZER_ACTIVE_HIGH = False
+
 # 屏幕右下角会显示这个版本号：换过固件后先看它有没有变，
 # 否则"屏上还是 MOCK!"其实只是板子里跑的是旧代码。
-FW_VERSION = "v5"
+FW_VERSION = "v7"
 
 LOST_MS = 15_000
 REMIND_MS = 20_000
@@ -211,6 +217,68 @@ class Heartbeat:
         }
 
 
+class Buzzer:
+    """3 针有源蜂鸣器：只按状态打节拍，不阻塞主循环。
+
+    节拍约定（用耳朵就能分辨严重程度）：
+      DOWN  700ms 响 / 300ms 停，一直循环 —— 出事，快来看
+      WARN  每 3 秒短叫 120ms —— 有点不对，但还能用
+      OK    静音
+    """
+
+    def __init__(self, pin_no=BUZZER_PIN):
+        self.pin = None
+        self.pin_no = pin_no
+        self.enabled = bool(BUZZER_ENABLED) and pin_no is not None
+        self.start = time.ticks_ms()
+        if not self.enabled:
+            return
+        try:
+            self.pin = Pin(pin_no, Pin.OUT)
+            self.off()
+            print("buzzer on gpio", pin_no, "active_high", BUZZER_ACTIVE_HIGH)
+            # 上电自检：短叫一声，能听见就说明接线对了
+            self.on()
+            time.sleep_ms(60)
+            self.off()
+        except Exception as exc:  # noqa: BLE001
+            print("buzzer init fail", exc)
+            self.pin = None
+
+    def on(self):
+        if not self.enabled:
+            return
+        self.pin = Pin(self.pin_no, Pin.OUT)
+        self.pin.value(1 if BUZZER_ACTIVE_HIGH else 0)
+
+    def off(self):
+        """静音 = 放开引脚（高阻），既不驱动高也不驱动低。
+
+        之前用"驱动相反电平"来静音，遇到反极性的模块就会一直响；
+        改成高阻后，高电平触发和低电平触发的模块都不会响。
+        """
+        if not self.enabled:
+            return
+        try:
+            self.pin = Pin(self.pin_no, Pin.IN)
+        except Exception:  # noqa: BLE001
+            self.pin = Pin(self.pin_no, Pin.OUT)
+            self.pin.value(1 if BUZZER_ACTIVE_HIGH else 0)
+
+    def update(self, state, now=None):
+        if self.pin is None:
+            return
+        now = time.ticks_ms() if now is None else now
+        if state == "DOWN":
+            phase = time.ticks_diff(now, self.start) % 1000
+            self.on() if phase < 700 else self.off()
+        elif state == "WARN":
+            phase = time.ticks_diff(now, self.start) % 3000
+            self.on() if phase < 120 else self.off()
+        else:
+            self.off()
+
+
 class BleLink:
     def __init__(self, on_line):
         self.on_line = on_line
@@ -269,6 +337,7 @@ class BleLink:
 
 def main():
     screen = Screen()
+    buzzer = Buzzer()
     beat = Heartbeat()
     link = None
 
@@ -299,7 +368,8 @@ def main():
         if time.ticks_diff(now, last_draw) > 200:
             screen.draw(view)
             last_draw = now
-        # 只做显示：本板不接蜂鸣器，状态靠屏幕颜色与文字表达
+        # 蜂鸣器按状态打节拍：DOWN 长响、WARN 短叫、正常静音
+        buzzer.update(view["state"], now)
         time.sleep_ms(50)
 
 

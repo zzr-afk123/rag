@@ -41,7 +41,7 @@ def health(
         llm_mock=service.llm.is_mock,
         embedder=service.kb.embedder.name,
         embedder_mock=service.kb.embedder.is_mock,
-        chunks=service.kb.vector_store.count(),
+        chunks=service.kb.vector_count(),
         score_threshold=settings.retrieval.score_threshold,
         lan_urls=build_urls(host, port),
         host=host,

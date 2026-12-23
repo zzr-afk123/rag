@@ -156,6 +156,9 @@ class KnowledgeBase:
         )
         #: 同步完成后的回调（答案缓存用它作废旧答案）
         self._sync_hooks: list[Any] = []
+        #: /health 每几秒被轮询一次，向量库 count() 要进 Chroma 查一遍；
+        #: 缓存 3 秒既能让探活保持毫秒级，又不会把"刚同步完"显示成旧数字。
+        self._count_cache: tuple[float, int] | None = None
         self.retriever = HybridRetriever(
             self.settings,
             self.embedder,
@@ -299,13 +302,26 @@ class KnowledgeBase:
                 "documents": manifest.doc_count,
             }
 
+    def vector_count(self, *, ttl: float = 3.0) -> int:
+        """向量库里的片段数（带几秒缓存）。
+
+        ``/health``、心跳屏、加载页都会轮询这个数字，而 ``VectorStore.count()``
+        要真的进 Chroma/内存库查一遍——实测在并发探活时能占掉每请求一百多毫秒。
+        """
+        now = time.monotonic()
+        if self._count_cache is not None and now - self._count_cache[0] < ttl:
+            return self._count_cache[1]
+        count = int(self.vector_store.count())
+        self._count_cache = (now, count)
+        return count
+
     def status(self) -> dict[str, Any]:
         """返回索引概况，供 ``GET /kb/status`` 使用。"""
         manifest = load_manifest(self.settings.manifest_path)
         return {
             "documents": manifest.doc_count,
             "manifest_chunks": manifest.chunk_count,
-            "vector_chunks": self.vector_store.count(),
+            "vector_chunks": self.vector_count(ttl=3.0),
             "bm25_chunks": self.bm25.count,
             "last_sync": manifest.updated_at or None,
             "collection": self.settings.collection_name,
@@ -348,6 +364,7 @@ class KnowledgeBase:
         self._sync_hooks.append(callback)
 
     def _notify_sync_done(self, report: SyncReport) -> None:
+        self._count_cache = None  # 刚同步完，别让 /health 还报旧数字
         for hook in list(self._sync_hooks):
             try:
                 hook(report)

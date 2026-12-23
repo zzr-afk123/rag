@@ -113,6 +113,18 @@ def test_forwarded_for_used_when_trusted() -> None:
     assert client.post("/chat", headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 429
 
 
+def test_rate_limit_counts_per_session_cookie() -> None:
+    """同一个出口 IP 下的两个访客各算各的：教室里 100 人共用 NAT 不该被当成一个人。"""
+    client = _spoof_client(trust=False, rate=1)
+    first = client.post("/chat", cookies={"rag_session": "visitor-a"})
+    second = client.post("/chat", cookies={"rag_session": "visitor-b"})
+    again = client.post("/chat", cookies={"rag_session": "visitor-a"})
+
+    assert first.status_code == 200
+    assert second.status_code == 200  # 同一 IP，但换了会话
+    assert again.status_code == 429  # 同一个会话超过 1 次/分钟
+
+
 def test_rate_limiter_sweeps_stale_keys(monkeypatch) -> None:
     """大量一次性来源不能把内存无限撑大（阈值调小以便触发）。"""
     import time

@@ -107,12 +107,14 @@ class AccessControlMiddleware(BaseHTTPMiddleware):
         dept_token: str = "",
         dept_prefixes: tuple[str, ...] = DEPT_PREFIXES,
         trust_forwarded_for: bool = False,
+        cookie_name: str = "rag_session",
     ) -> None:
         super().__init__(app)
         self._token = token.strip()
         self._dept_token = dept_token.strip()
         self._dept_prefixes = dept_prefixes
         self._trust_forwarded_for = trust_forwarded_for
+        self._cookie_name = cookie_name
         self._limiter = RateLimiter(rate_limit_per_min)
 
     async def dispatch(self, request: Request, call_next):  # noqa: ANN001, ANN201
@@ -139,8 +141,14 @@ class AccessControlMiddleware(BaseHTTPMiddleware):
         if dept_path:
             return await call_next(request)
 
-        client_ip_value = client_ip(request, trust_forwarded_for=self._trust_forwarded_for)
-        allowed, retry_after = self._limiter.check(client_ip_value)
+        # 限流按"访客/会话"而不是纯 IP：教室里 100 个人挂在同一个出口 NAT 后面，
+        # 按 IP 计数会把整班人当成一个人，前面 60 个用完后面全部 429。
+        session_cookie = request.cookies.get(self._cookie_name) or ""
+        if session_cookie:
+            bucket = "session:" + session_cookie[:64]
+        else:
+            bucket = client_ip(request, trust_forwarded_for=self._trust_forwarded_for)
+        allowed, retry_after = self._limiter.check(bucket)
         if not allowed:
             return JSONResponse(
                 {"detail": f"请求过于频繁（{self._limiter.limit}/分钟），请 {retry_after}s 后再试"},
